@@ -96,6 +96,8 @@ def draw():
     ell(d, 60, 60, 300, 300, (24, 124, 122))   # soft wall light
     ell(d, 740, 40, 1010, 270, (24, 124, 122))
 
+    ell(d, 90, 900, 700, 990, (238, 208, 158))
+    ell(d, 600, 800, 990, 900, (238, 208, 158))
     # ---- coffee pool (under mug, spreading toward viewer) ----
     blob(d, 800, 880, 262, 105, 0.10, 1.3, COFFEE)
     blob(d, 720, 862, 210, 68, 0.12, 4.0, COFFEE_L)
@@ -191,6 +193,7 @@ def draw():
     poly(d, [(700, 640), (880, 555), (915, 660), (735, 760)], RED_D)
     # white stripe + heart-free plain band
     poly(d, [(760, 562), (815, 538), (885, 740), (828, 768)], WHITE)
+    poly(d, [(845, 522), (868, 512), (932, 700), (908, 712)], (235, 120, 125))
     # mug mouth (rim ellipse) with coffee still inside
     ell(d, 600, 575, 745, 855, WHITE, INK, 8)
     ell(d, 622, 600, 723, 830, COFFEE)
