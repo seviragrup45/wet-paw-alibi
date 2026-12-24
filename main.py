@@ -1,9 +1,9 @@
-"""Wet Paw Alibi — deterministic 1024x1024 editorial illustration generator.
+"""Wet Paw Alibi — pure Python standard-library 1024x1024 PNG generator.
 
-Stage 2 revision: true Porter-Duff alpha compositing, smooth vector ribbon
-strokes (zero beading), seamless plump cat anatomy, stronger innocent denial
-expression, organic coffee splashes, cleaner dripping paw separation, and
-enriched teal / orange / cherry-red / espresso contrast.
+Zero third-party dependencies (no Pillow). Implements a custom anti-aliased
+scanline rasterizer on a flat RGB bytearray, cropped 1-byte alpha masks for
+clean clipping, analytical soft gradients/glows/shadows, Catmull-Rom spline
+curves, tapered vector ribbons, and a deterministic PNG encoder (zlib+struct).
 """
 
 from __future__ import annotations
@@ -11,372 +11,214 @@ from __future__ import annotations
 import math
 import os
 import random
+import struct
+import zlib
 from pathlib import Path
-from typing import Callable, Sequence
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
-
-# Output specification
-OUTPUT_SIZE = 1024
-SCALE = 1  # Direct 1024x1024 render for ultra-fast, low-memory execution
-CANVAS = OUTPUT_SIZE * SCALE
+W = 1024
+H = 1024
+W3 = W * 3
 SEED = 20261224
 
-# Palette — crisp teal wall / pale cream table / marmalade cat / cherry-red mug / espresso
-WALL_DARK = (14, 52, 66, 255)
-WALL_MID = (24, 84, 98, 255)
-WALL_BOTTOM = (18, 66, 78, 255)
-WALL_STRIPE = (16, 62, 74, 80)
+# Palette (R, G, B)
+WALL_DARK = (14, 52, 66)
+WALL_MID = (24, 84, 98)
+WALL_BOT = (18, 66, 78)
 
-TABLE_TOP = (246, 234, 214, 255)
-TABLE_MID = (236, 218, 192, 255)
-TABLE_BOT = (218, 196, 166, 255)
-TABLE_GRAIN = (190, 162, 128, 52)
+TABLE_TOP = (246, 234, 214)
+TABLE_MID = (236, 218, 192)
+TABLE_BOT = (218, 196, 166)
 
-CAT_ORANGE_HI = (255, 174, 82, 255)
-CAT_ORANGE_LIGHT = (248, 148, 46, 255)
-CAT_ORANGE = (236, 120, 26, 255)
-CAT_ORANGE_SHADE = (202, 86, 16, 255)
-CAT_ORANGE_DEEP = (164, 62, 12, 255)
-CAT_STRIPE = (176, 64, 12, 215)
-CAT_STRIPE_SOFT = (178, 68, 14, 155)
-CAT_CREAM = (255, 247, 234, 255)
-CAT_CREAM_SHADE = (234, 214, 188, 255)
-CAT_OUTLINE = (68, 28, 14, 255)
-EAR_PINK = (242, 148, 134, 255)
-EAR_PINK_DEEP = (212, 102, 92, 255)
+CAT_ORANGE_HI = (255, 174, 82)
+CAT_ORANGE_LIGHT = (248, 148, 46)
+CAT_ORANGE = (236, 120, 26)
+CAT_ORANGE_SHADE = (202, 86, 16)
+CAT_ORANGE_DEEP = (164, 62, 12)
+CAT_STRIPE = (176, 64, 12)
+CAT_STRIPE_SOFT = (178, 68, 14)
+CAT_CREAM = (255, 247, 234)
+CAT_CREAM_SHADE = (234, 214, 188)
+CAT_OUTLINE = (68, 28, 14)
+EAR_PINK = (242, 148, 134)
+EAR_PINK_DEEP = (212, 102, 92)
 BLUSH_RGB = (238, 104, 96)
-NOSE_PINK = (232, 102, 98, 255)
-EYE_SCLERA = (255, 253, 248, 255)
-EYE_IRIS_OUTER = (44, 122, 70, 255)
-EYE_IRIS_INNER = (116, 200, 110, 255)
-EYE_PUPIL = (20, 16, 26, 255)
+NOSE_PINK = (232, 102, 98)
+EYE_SCLERA = (255, 253, 248)
+EYE_IRIS_OUTER = (44, 122, 70)
+EYE_IRIS_INNER = (116, 200, 110)
+EYE_PUPIL = (20, 16, 26)
 
-MUG_RED_BRIGHT = (240, 62, 52, 255)
-MUG_RED = (208, 26, 26, 255)
-MUG_RED_SHADE = (144, 14, 18, 255)
-MUG_RED_DEEP = (94, 10, 14, 255)
-MUG_RIM_CREAM = (250, 240, 226, 255)
-MUG_RIM_SHADE = (208, 190, 170, 255)
-MUG_INSIDE_DARK = (40, 15, 8, 255)
-MUG_OUTLINE = (64, 12, 14, 255)
+MUG_RED_BRIGHT = (240, 62, 52)
+MUG_RED = (208, 26, 26)
+MUG_RED_SHADE = (144, 14, 18)
+MUG_RED_DEEP = (94, 10, 14)
+MUG_RIM_CREAM = (250, 240, 226)
+MUG_RIM_SHADE = (208, 190, 170)
+MUG_INSIDE_DARK = (40, 15, 8)
+MUG_OUTLINE = (64, 12, 14)
 
-COFFEE_DEEP = (30, 12, 5, 255)
-COFFEE_MID = (58, 25, 10, 255)
-COFFEE_EDGE = (130, 66, 26, 255)
-COFFEE_CREMA = (182, 112, 54, 255)
-COFFEE_SPEC = (255, 246, 232, 255)
+COFFEE_DEEP = (30, 12, 5)
+COFFEE_MID = (58, 25, 10)
+COFFEE_EDGE = (130, 66, 26)
+COFFEE_CREMA = (182, 112, 54)
+COFFEE_SPEC = (255, 246, 232)
+
+# Pre-built row cache for ultra-fast opaque horizontal span slice copies
+_SOLID_ROW_CACHE: dict[tuple[int, int, int], bytes] = {}
+
+
+def _solid_row(r: int, g: int, b: int) -> bytes:
+    key = (r, g, b)
+    row = _SOLID_ROW_CACHE.get(key)
+    if row is None:
+        row = bytes((r, g, b)) * W
+        _SOLID_ROW_CACHE[key] = row
+    return row
+
+
+# ---------------------------------------------------------------------------
+# Geometry & spline helpers
+# ---------------------------------------------------------------------------
 
 Point = tuple[float, float]
-RGBA = tuple[int, int, int, int]
+RGB = tuple[int, int, int]
 
 
-def S(v: float) -> float:
-    return v * SCALE
-
-
-def sp(pts: Sequence[Point]) -> list[Point]:
-    return [(x * SCALE, y * SCALE) for x, y in pts]
-
-
-def new_layer() -> Image.Image:
-    return Image.new("RGBA", (CANVAS, CANVAS), (0, 0, 0, 0))
-
-
-# Reusable scratch layer for zero-allocation bbox-cropped compositing
-_SCRATCH: Image.Image | None = None
-_SCRATCH_DRAW: ImageDraw.ImageDraw | None = None
-
-
-def _get_scratch() -> tuple[Image.Image, ImageDraw.ImageDraw]:
-    global _SCRATCH, _SCRATCH_DRAW
-    if _SCRATCH is None or _SCRATCH.size != (CANVAS, CANVAS):
-        _SCRATCH = Image.new("RGBA", (CANVAS, CANVAS), (0, 0, 0, 0))
-        _SCRATCH_DRAW = ImageDraw.Draw(_SCRATCH)
-    return _SCRATCH, _SCRATCH_DRAW
-
-
-def blur_layer(layer: Image.Image, radius: float) -> Image.Image:
-    """Fast visually-equivalent Gaussian blur via automatic downsampling for large radii."""
-    r = radius * SCALE
-    if r <= 0.0:
-        return layer
-    w, h = layer.size
-    if r >= 4.0 and min(w, h) >= 32:
-        factor = min(8, max(2, int(r // 2.5)))
-        sw = max(4, w // factor)
-        sh = max(4, h // factor)
-        small = layer.resize((sw, sh), Image.Resampling.BILINEAR)
-        small = small.filter(ImageFilter.GaussianBlur(radius=r / factor))
-        return small.resize((w, h), Image.Resampling.BILINEAR)
-    return layer.filter(ImageFilter.GaussianBlur(radius=r))
-
-
-def paint_over(
-    target: Image.Image,
-    draw_fn: Callable[[ImageDraw.ImageDraw], None],
-    alpha_scale: float = 1.0,
-    blur: float = 0.0,
-    mask: Image.Image | None = None,
-) -> None:
-    """Safely composite RGBA shapes onto target using true Porter-Duff alpha_composite.
-
-    Uses a single reusable scratch buffer and crops tightly to the drawn bbox
-    (+ blur padding) to minimize allocations and speed up filtering by 10-100x.
-    """
-    ov, draw = _get_scratch()
-    draw_fn(draw)
-    bbox = ov.getbbox()
-    if bbox is None:
-        return
-
-    bx0, by0, bx1, by1 = bbox
-    pad = int(math.ceil(blur * SCALE * 3.0)) + 2 if blur > 0 else 0
-    cx0 = max(0, bx0 - pad)
-    cy0 = max(0, by0 - pad)
-    cx1 = min(CANVAS, bx1 + pad)
-    cy1 = min(CANVAS, by1 + pad)
-
-    patch = ov.crop((cx0, cy0, cx1, cy1))
-    # Clear only the dirty bbox on the reusable scratch layer
-    ov.paste((0, 0, 0, 0), bbox)
-
-    if blur > 0:
-        patch = blur_layer(patch, blur)
-    if alpha_scale < 0.999:
-        scale = alpha_scale
-        patch.putalpha(patch.getchannel("A").point(lambda p: int(p * scale)))
-    if mask is not None:
-        mpatch = mask.crop((cx0, cy0, cx1, cy1))
-        patch.putalpha(ImageChops.multiply(patch.getchannel("A"), mpatch.getchannel("A")))
-    target.alpha_composite(patch, (cx0, cy0))
-
-
-def composite_masked(base: Image.Image, paint: Image.Image, mask: Image.Image) -> None:
-    """Composite paint onto base clipped cleanly to mask's tight bounding box."""
-    bbox = mask.getbbox()
-    if bbox is None:
-        return
-    p_crop = paint.crop(bbox)
-    m_crop = mask.crop(bbox)
-    p_crop.putalpha(ImageChops.multiply(p_crop.getchannel("A"), m_crop.getchannel("A")))
-    base.alpha_composite(p_crop, (bbox[0], bbox[1]))
-
-
-def catmull_rom_closed(points: Sequence[Point], samples_per_seg: int = 16) -> list[Point]:
+def catmull_rom_closed(points: list[Point], samples: int = 12) -> list[Point]:
     n = len(points)
     if n < 3:
         return list(points)
     out: list[Point] = []
     for i in range(n):
-        p0 = points[(i - 1) % n]
-        p1 = points[i]
-        p2 = points[(i + 1) % n]
-        p3 = points[(i + 2) % n]
-        for s in range(samples_per_seg):
-            t = s / samples_per_seg
+        p0x, p0y = points[(i - 1) % n]
+        p1x, p1y = points[i]
+        p2x, p2y = points[(i + 1) % n]
+        p3x, p3y = points[(i + 2) % n]
+        ax = 2.0 * p1x
+        bx = -p0x + p2x
+        cx = 2.0 * p0x - 5.0 * p1x + 4.0 * p2x - p3x
+        dx = -p0x + 3.0 * p1x - 3.0 * p2x + p3x
+        ay = 2.0 * p1y
+        by = -p0y + p2y
+        cy = 2.0 * p0y - 5.0 * p1y + 4.0 * p2y - p3y
+        dy = -p0y + 3.0 * p1y - 3.0 * p2y + p3y
+        for s in range(samples):
+            t = s / samples
             t2 = t * t
             t3 = t2 * t
-            x = 0.5 * (
-                2.0 * p1[0]
-                + (-p0[0] + p2[0]) * t
-                + (2.0 * p0[0] - 5.0 * p1[0] + 4.0 * p2[0] - p3[0]) * t2
-                + (-p0[0] + 3.0 * p1[0] - 3.0 * p2[0] + p3[0]) * t3
-            )
-            y = 0.5 * (
-                2.0 * p1[1]
-                + (-p0[1] + p2[1]) * t
-                + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
-                + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3
-            )
-            out.append((x, y))
+            out.append((0.5 * (ax + bx * t + cx * t2 + dx * t3), 0.5 * (ay + by * t + cy * t2 + dy * t3)))
     return out
 
 
-def catmull_rom_open(points: Sequence[Point], samples_per_seg: int = 14) -> list[Point]:
+def catmull_rom_open(points: list[Point], samples: int = 10) -> list[Point]:
     n = len(points)
     if n < 3:
         return list(points)
     ext = [
-        (2 * points[0][0] - points[1][0], 2 * points[0][1] - points[1][1]),
+        (2.0 * points[0][0] - points[1][0], 2.0 * points[0][1] - points[1][1]),
         *points,
-        (2 * points[-1][0] - points[-2][0], 2 * points[-1][1] - points[-2][1]),
+        (2.0 * points[-1][0] - points[-2][0], 2.0 * points[-1][1] - points[-2][1]),
     ]
     out: list[Point] = []
     for i in range(1, n):
-        p0, p1, p2, p3 = ext[i - 1], ext[i], ext[i + 1], ext[i + 2]
-        for s in range(samples_per_seg):
-            t = s / samples_per_seg
+        p0x, p0y = ext[i - 1]
+        p1x, p1y = ext[i]
+        p2x, p2y = ext[i + 1]
+        p3x, p3y = ext[i + 2]
+        ax = 2.0 * p1x
+        bx = -p0x + p2x
+        cx = 2.0 * p0x - 5.0 * p1x + 4.0 * p2x - p3x
+        dx = -p0x + 3.0 * p1x - 3.0 * p2x + p3x
+        ay = 2.0 * p1y
+        by = -p0y + p2y
+        cy = 2.0 * p0y - 5.0 * p1y + 4.0 * p2y - p3y
+        dy = -p0y + 3.0 * p1y - 3.0 * p2y + p3y
+        for s in range(samples):
+            t = s / samples
             t2 = t * t
             t3 = t2 * t
-            x = 0.5 * (
-                2.0 * p1[0]
-                + (-p0[0] + p2[0]) * t
-                + (2.0 * p0[0] - 5.0 * p1[0] + 4.0 * p2[0] - p3[0]) * t2
-                + (-p0[0] + 3.0 * p1[0] - 3.0 * p2[0] + p3[0]) * t3
-            )
-            y = 0.5 * (
-                2.0 * p1[1]
-                + (-p0[1] + p2[1]) * t
-                + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
-                + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3
-            )
-            out.append((x, y))
+            out.append((0.5 * (ax + bx * t + cx * t2 + dx * t3), 0.5 * (ay + by * t + cy * t2 + dy * t3)))
     out.append(points[-1])
     return out
 
 
-def ellipse_pts(cx: float, cy: float, rx: float, ry: float, angle_deg: float = 0.0, n: int = 56) -> list[Point]:
+def ellipse_pts(cx: float, cy: float, rx: float, ry: float, angle_deg: float = 0.0, n: int = 44) -> list[Point]:
     ang = math.radians(angle_deg)
     ca, sa = math.cos(ang), math.sin(ang)
-    return [
-        (
-            cx + rx * math.cos(2.0 * math.pi * i / n) * ca - ry * math.sin(2.0 * math.pi * i / n) * sa,
-            cy + rx * math.cos(2.0 * math.pi * i / n) * sa + ry * math.sin(2.0 * math.pi * i / n) * ca,
-        )
-        for i in range(n)
-    ]
+    step = math.tau / n
+    out: list[Point] = []
+    for i in range(n):
+        t = i * step
+        ex = rx * math.cos(t)
+        ey = ry * math.sin(t)
+        out.append((cx + ex * ca - ey * sa, cy + ex * sa + ey * ca))
+    return out
 
 
-def ribbon_polygon(pts: Sequence[Point], w_start: float, w_end: float, w_mid: float | None = None) -> list[Point]:
-    """Build a silky smooth closed polygon ribbon along pts with rounded caps (no beading!)."""
-    if len(pts) < 2:
+def ribbon_polygon(
+    pts: list[Point],
+    w_start: float,
+    w_end: float,
+    w_mid: float | None = None,
+    cap_steps: int = 5,
+) -> list[Point]:
+    n = len(pts)
+    if n < 2:
         return list(pts)
     cum = [0.0]
-    for i in range(1, len(pts)):
+    for i in range(1, n):
         cum.append(cum[-1] + math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
-    total = max(cum[-1], 1e-6)
+    total = cum[-1] if cum[-1] > 1e-6 else 1.0
 
     left: list[Point] = []
     right: list[Point] = []
     normals: list[Point] = []
     radii: list[float] = []
-    for i, (x, y) in enumerate(pts):
-        p_prev = pts[max(0, i - 1)]
-        p_next = pts[min(len(pts) - 1, i + 1)]
-        dx = p_next[0] - p_prev[0]
-        dy = p_next[1] - p_prev[1]
-        length = max(math.hypot(dx, dy), 1e-6)
-        nx, ny = -dy / length, dx / length
+    for i in range(n):
+        px0, py0 = pts[i - 1 if i > 0 else 0]
+        px1, py1 = pts[i + 1 if i < n - 1 else n - 1]
+        dx, dy = px1 - px0, py1 - py0
+        ln = math.hypot(dx, dy)
+        if ln < 1e-6:
+            nx, ny = 0.0, 1.0
+        else:
+            nx, ny = -dy / ln, dx / ln
         t = cum[i] / total
         if w_mid is None:
             w = w_start + (w_end - w_start) * t
         else:
-            # Quadratic Bezier width profile for lush tapered strokes
             u = 1.0 - t
             w = u * u * w_start + 2.0 * u * t * w_mid + t * t * w_end
-        r = max(0.5, 0.5 * w)
+        r = 0.5 * w if w > 0.6 else 0.3
         normals.append((nx, ny))
         radii.append(r)
+        x, y = pts[i]
         left.append((x + nx * r, y + ny * r))
         right.append((x - nx * r, y - ny * r))
 
     # Rounded end caps
     cap_end: list[Point] = []
-    enx, eny = normals[-1]
     ex, ey = pts[-1]
+    enx, eny = normals[-1]
     er = radii[-1]
-    base_ang = math.atan2(eny, enx)
-    for k in range(1, 7):
-        a = base_ang - math.pi * k / 7.0
+    ba = math.atan2(eny, enx)
+    for k in range(1, cap_steps + 1):
+        a = ba - math.pi * k / (cap_steps + 1)
         cap_end.append((ex + math.cos(a) * er, ey + math.sin(a) * er))
 
     cap_start: list[Point] = []
-    snx, sny = normals[0]
     sx, sy = pts[0]
+    snx, sny = normals[0]
     sr = radii[0]
-    base_ang = math.atan2(-sny, -snx)
-    for k in range(1, 7):
-        a = base_ang - math.pi * k / 7.0
+    ba = math.atan2(-sny, -snx)
+    for k in range(1, cap_steps + 1):
+        a = ba - math.pi * k / (cap_steps + 1)
         cap_start.append((sx + math.cos(a) * sr, sy + math.sin(a) * sr))
 
     return [*left, *cap_end, *reversed(right), *cap_start]
 
 
-def draw_ribbon(
-    target: Image.Image,
-    pts: Sequence[Point],
-    w_start: float,
-    w_end: float,
-    color: RGBA,
-    w_mid: float | None = None,
-    blur: float = 0.0,
-) -> None:
-    """Draw a smooth anti-aliased tapered ribbon composited cleanly with alpha."""
-    if len(pts) < 2:
-        return
-    poly = ribbon_polygon(pts, w_start, w_end, w_mid)
-    solid = (color[0], color[1], color[2], 255)
-    alpha_scale = color[3] / 255.0
-    paint_over(target, lambda d: d.polygon(poly, fill=solid), alpha_scale=alpha_scale, blur=blur)
-
-
-def draw_closed_outline(target: Image.Image, pts: Sequence[Point], width: float, color: RGBA) -> None:
-    """Draw a silky smooth closed outline on an isolated layer (zero vertex bumps)."""
-    if len(pts) < 3:
-        return
-    solid = (color[0], color[1], color[2], 255)
-    alpha_scale = color[3] / 255.0
-    w_int = max(1, int(round(width)))
-    r = width * 0.5
-
-    def _draw(d: ImageDraw.ImageDraw) -> None:
-        d.line([*pts, pts[0]], fill=solid, width=w_int, joint="curve")
-        for x, y in pts[::2]:
-            d.ellipse((x - r, y - r, x + r, y + r), fill=solid)
-
-    paint_over(target, _draw, alpha_scale=alpha_scale, blur=0.35 if SCALE == 1 else 0.0)
-
-
-def draw_open_stroke(target: Image.Image, pts: Sequence[Point], width: float, color: RGBA) -> None:
-    draw_ribbon(target, pts, width, width, color)
-
-
-def make_vertical_gradient(
-    width: int,
-    height: int,
-    stops: Sequence[tuple[float, RGBA]],
-) -> Image.Image:
-    col = Image.new("RGBA", (1, height))
-    px = col.load()
-    for y in range(height):
-        t = y / max(1, height - 1)
-        for i in range(len(stops) - 1):
-            t0, c0 = stops[i]
-            t1, c1 = stops[i + 1]
-            if t0 <= t <= t1:
-                u = (t - t0) / max(1e-6, t1 - t0)
-                px[0, y] = tuple(int(c0[k] + (c1[k] - c0[k]) * u) for k in range(4))
-                break
-    return col.resize((width, height), Image.Resampling.BILINEAR)
-
-
-def draw_radial_glow(
-    cx: float,
-    cy: float,
-    rx: float,
-    ry: float,
-    rgb: tuple[int, int, int],
-    peak_alpha: int,
-    blur_radius: float = 24.0,
-) -> Image.Image:
-    # Render smooth radial glow at 1/8 resolution then upscale — ~64x faster, identical look!
-    ds = 8
-    sw, sh = max(16, CANVAS // ds), max(16, CANVAS // ds)
-    img = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    scx, scy = cx / ds, cy / ds
-    srx, sry = rx / ds, ry / ds
-    steps = 22
-    for i in range(steps, 0, -1):
-        frac = i / steps
-        alpha = int(peak_alpha * ((1.0 - frac) ** 1.7))
-        d.ellipse((scx - srx * frac, scy - sry * frac, scx + srx * frac, scy + sry * frac), fill=(*rgb, alpha))
-    img = img.filter(ImageFilter.GaussianBlur(radius=(blur_radius * SCALE) / ds))
-    return img.resize((CANVAS, CANVAS), Image.Resampling.BILINEAR)
-
-
-def make_splat_polygon(
+def make_splat_pts(
     cx: float,
     cy: float,
     rx: float,
@@ -384,157 +226,616 @@ def make_splat_polygon(
     angle_deg: float,
     rng: random.Random,
     lobes: int = 8,
-    wobble: float = 0.24,
+    wobble: float = 0.25,
 ) -> list[Point]:
-    """Generate an organic asymmetrical liquid splash blob (not a stiff circle/oval!)."""
     ang = math.radians(angle_deg)
     ca, sa = math.cos(ang), math.sin(ang)
     ctrl: list[Point] = []
     for i in range(lobes):
-        t = 2.0 * math.pi * i / lobes
-        r_mult = 1.0 + rng.uniform(-wobble, wobble)
+        t = math.tau * i / lobes
+        rm = 1.0 + rng.uniform(-wobble, wobble)
         if i % 3 == 0:
-            r_mult += wobble * 0.65
-        lx = rx * r_mult * math.cos(t)
-        ly = ry * r_mult * math.sin(t)
-        ctrl.append((S(cx + lx * ca - ly * sa), S(cy + lx * sa + ly * ca)))
-    return catmull_rom_closed(ctrl, 10)
+            rm += wobble * 0.6
+        lx = rx * rm * math.cos(t)
+        ly = ry * rm * math.sin(t)
+        ctrl.append((cx + lx * ca - ly * sa, cy + lx * sa + ly * ca))
+    return catmull_rom_closed(ctrl, 8)
 
 
-def build_background(rng: random.Random) -> Image.Image:
-    bg = new_layer()
-    horizon = int(S(594))
+# ---------------------------------------------------------------------------
+# Fast cropped 1-byte alpha Mask + anti-aliased scanline rasterizer
+# ---------------------------------------------------------------------------
 
-    wall = make_vertical_gradient(
-        CANVAS,
-        horizon + int(S(6)),
-        [(0.0, WALL_DARK), (0.48, WALL_MID), (1.0, WALL_BOTTOM)],
+class Mask:
+    """Cropped 8-bit coverage mask (0..255) for razor-sharp silhouette clipping."""
+
+    __slots__ = ("x0", "y0", "w", "h", "data")
+
+    def __init__(self, x0: int, y0: int, w: int, h: int, data: bytearray) -> None:
+        self.x0 = x0
+        self.y0 = y0
+        self.w = w
+        self.h = h
+        self.data = data
+
+
+def _build_edges(pts: list[Point]) -> list[tuple[float, float, float, float]]:
+    """Return non-horizontal edges normalized with y0 < y1: (y0, y1, x0, inv_slope)."""
+    edges: list[tuple[float, float, float, float]] = []
+    n = len(pts)
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        if y0 == y1:
+            continue
+        if y0 > y1:
+            x0, x1 = x1, x0
+            y0, y1 = y1, y0
+        edges.append((y0, y1, x0, (x1 - x0) / (y1 - y0)))
+    return edges
+
+
+def _poly_spans_aa(pts: list[Point], aa_rows: int = 2) -> tuple[int, int, int, int, dict[int, list[tuple[int, int, int]]]]:
+    """Rasterize polygon into (x_min, y_min, x_max, y_max, {y: [(x0, x1, cov), ...]}).
+
+    Uses vertical sub-row sampling (aa_rows) with analytical horizontal edge
+    coverage so silhouettes, curves, eyes, and thin whiskers render silky smooth!
+    """
+    if len(pts) < 3:
+        return 0, 0, 0, 0, {}
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    min_x = max(0, int(math.floor(min(xs))))
+    max_x = min(W, int(math.ceil(max(xs))) + 1)
+    min_y = max(0, int(math.floor(min(ys))))
+    max_y = min(H, int(math.ceil(max(ys))) + 1)
+    if min_x >= max_x or min_y >= max_y:
+        return 0, 0, 0, 0, {}
+
+    edges = _build_edges(pts)
+    # Sort by y0 for fast early breaks
+    edges.sort(key=lambda e: e[0])
+    sub_offsets = [(k + 0.5) / aa_rows for k in range(aa_rows)]
+    weight = 255.0 / aa_rows
+    rows: dict[int, list[tuple[int, int, int]]] = {}
+
+    if aa_rows == 1:
+        # Ultra-fast exact horizontal AA path
+        for y in range(min_y, max_y):
+            sy = y + 0.5
+            xs_hit: list[float] = []
+            for y0, y1, x0, inv in edges:
+                if y0 > sy:
+                    break
+                if y1 > sy:
+                    xs_hit.append(x0 + (sy - y0) * inv)
+            if len(xs_hit) < 2:
+                continue
+            xs_hit.sort()
+            row_spans: list[tuple[int, int, int]] = []
+            for j in range(0, len(xs_hit) - 1, 2):
+                lx = xs_hit[j]
+                rx = xs_hit[j + 1]
+                if rx <= 0.0 or lx >= W:
+                    continue
+                if lx < 0.0:
+                    lx = 0.0
+                if rx > W:
+                    rx = float(W)
+                ix0 = int(lx)
+                ix1 = int(rx)
+                if ix0 == ix1:
+                    c = int((rx - lx) * 255.0 + 0.5)
+                    if c > 0:
+                        row_spans.append((ix0, ix0 + 1, c))
+                else:
+                    fl = int((ix0 + 1.0 - lx) * 255.0 + 0.5)
+                    if fl > 0:
+                        row_spans.append((ix0, ix0 + 1, fl))
+                    if ix1 > ix0 + 1:
+                        row_spans.append((ix0 + 1, ix1, 255))
+                    fr = int((rx - ix1) * 255.0 + 0.5)
+                    if fr > 0 and ix1 < W:
+                        row_spans.append((ix1, ix1 + 1, fr))
+            if row_spans:
+                rows[y] = row_spans
+        return min_x, min_y, max_x, max_y, rows
+
+    # Multi-subrow path: merge edge coverage cleanly in a tiny per-row dict/list
+    for y in range(min_y, max_y):
+        sub_hits: list[tuple[float, float]] = []
+        row_min = W
+        row_max = 0
+        for off in sub_offsets:
+            sy = y + off
+            xs_hit = []
+            for y0, y1, x0, inv in edges:
+                if y0 > sy:
+                    break
+                if y1 > sy:
+                    xs_hit.append(x0 + (sy - y0) * inv)
+            if len(xs_hit) < 2:
+                continue
+            xs_hit.sort()
+            for j in range(0, len(xs_hit) - 1, 2):
+                lx = xs_hit[j]
+                rx = xs_hit[j + 1]
+                if rx <= 0.0 or lx >= W:
+                    continue
+                if lx < 0.0:
+                    lx = 0.0
+                if rx > W:
+                    rx = float(W)
+                sub_hits.append((lx, rx))
+                il = int(lx)
+                ir = int(rx) + 1
+                if il < row_min:
+                    row_min = il
+                if ir > row_max:
+                    row_max = ir
+
+        if not sub_hits or row_min >= row_max:
+            continue
+        if row_max > W:
+            row_max = W
+
+        # Fast path when all subrows fully cover an interior run: accumulate via small diff/array
+        span_w = row_max - row_min
+        cov = [0.0] * span_w
+        for lx, rx in sub_hits:
+            ix0 = int(lx)
+            ix1 = int(rx)
+            if ix0 == ix1:
+                idx = ix0 - row_min
+                if 0 <= idx < span_w:
+                    cov[idx] += (rx - lx) * weight
+            else:
+                idx0 = ix0 - row_min
+                if 0 <= idx0 < span_w:
+                    cov[idx0] += (ix0 + 1.0 - lx) * weight
+                s_lo = max(0, idx0 + 1)
+                s_hi = min(span_w, ix1 - row_min)
+                for k in range(s_lo, s_hi):
+                    cov[k] += weight
+                idx1 = ix1 - row_min
+                if 0 <= idx1 < span_w:
+                    cov[idx1] += (rx - ix1) * weight
+
+        # Run-length encode contiguous equal coverages for blazing fast slice fills
+        row_spans = []
+        i = 0
+        while i < span_w:
+            c = int(cov[i] + 0.5)
+            if c <= 0:
+                i += 1
+                continue
+            if c > 255:
+                c = 255
+            j = i + 1
+            if c == 255:
+                while j < span_w and cov[j] >= 254.5:
+                    j += 1
+            row_spans.append((row_min + i, row_min + j, c))
+            i = j
+        if row_spans:
+            rows[y] = row_spans
+
+    return min_x, min_y, max_x, max_y, rows
+
+
+def make_mask(pts: list[Point], aa_rows: int = 2) -> Mask:
+    x0, y0, x1, y1, rows = _poly_spans_aa(pts, aa_rows=aa_rows)
+    w = max(1, x1 - x0)
+    h = max(1, y1 - y0)
+    data = bytearray(w * h)
+    for y, spans in rows.items():
+        base = (y - y0) * w - x0
+        for sx0, sx1, cov in spans:
+            if cov == 255:
+                data[base + sx0 : base + sx1] = b"\xff" * (sx1 - sx0)
+            else:
+                data[base + sx0 : base + sx1] = bytes((cov,)) * (sx1 - sx0)
+    return Mask(x0, y0, w, h, data)
+
+
+def _blend_span(
+    buf: bytearray,
+    y: int,
+    x0: int,
+    x1: int,
+    r: int,
+    g: int,
+    b: int,
+    alpha: int,
+    mask: Mask | None = None,
+) -> None:
+    if alpha <= 0 or x0 >= x1:
+        return
+    if mask is None:
+        off = y * W3
+        if alpha >= 255:
+            buf[off + x0 * 3 : off + x1 * 3] = _solid_row(r, g, b)[: (x1 - x0) * 3]
+            return
+        a = alpha
+        inv = 255 - a
+        ra, ga, ba = r * a, g * a, b * a
+        p = off + x0 * 3
+        end = off + x1 * 3
+        while p < end:
+            buf[p] = (ra + buf[p] * inv) >> 8
+            buf[p + 1] = (ga + buf[p + 1] * inv) >> 8
+            buf[p + 2] = (ba + buf[p + 2] * inv) >> 8
+            p += 3
+    else:
+        my = y - mask.y0
+        if my < 0 or my >= mask.h:
+            return
+        mx0 = mask.x0
+        mx1 = mx0 + mask.w
+        if x0 < mx0:
+            x0 = mx0
+        if x1 > mx1:
+            x1 = mx1
+        if x0 >= x1:
+            return
+        mdata = mask.data
+        mbase = my * mask.w - mx0
+        off = y * W3
+        p = off + x0 * 3
+        for x in range(x0, x1):
+            mv = mdata[mbase + x]
+            if mv:
+                a = (alpha * mv) // 255
+                if a >= 255:
+                    buf[p] = r
+                    buf[p + 1] = g
+                    buf[p + 2] = b
+                elif a > 0:
+                    inv = 255 - a
+                    buf[p] = (r * a + buf[p] * inv) >> 8
+                    buf[p + 1] = (g * a + buf[p + 1] * inv) >> 8
+                    buf[p + 2] = (b * a + buf[p + 2] * inv) >> 8
+            p += 3
+
+
+def fill_poly(
+    buf: bytearray,
+    pts: list[Point],
+    rgb: RGB,
+    alpha: int = 255,
+    mask: Mask | None = None,
+    aa_rows: int = 2,
+) -> None:
+    if alpha <= 0:
+        return
+    _, _, _, _, rows = _poly_spans_aa(pts, aa_rows=aa_rows)
+    r, g, b = rgb
+    for y, spans in rows.items():
+        if mask is not None and (y < mask.y0 or y >= mask.y0 + mask.h):
+            continue
+        for x0, x1, cov in spans:
+            a = cov if alpha >= 255 else (alpha * cov) // 255
+            if a > 0:
+                _blend_span(buf, y, x0, x1, r, g, b, a, mask)
+
+
+def fill_ellipse(
+    buf: bytearray,
+    cx: float,
+    cy: float,
+    rx: float,
+    ry: float,
+    rgb: RGB,
+    alpha: int = 255,
+    mask: Mask | None = None,
+) -> None:
+    """Fast analytical anti-aliased axis-aligned ellipse fill."""
+    if rx <= 0 or ry <= 0 or alpha <= 0:
+        return
+    y0 = max(0, int(math.floor(cy - ry - 1.0)))
+    y1 = min(H, int(math.ceil(cy + ry + 1.0)))
+    if mask is not None:
+        y0 = max(y0, mask.y0)
+        y1 = min(y1, mask.y0 + mask.h)
+    r, g, b = rgb
+    rx2 = rx * rx
+    inv_ry2 = 1.0 / (ry * ry)
+    for y in range(y0, y1):
+        # 2-subrow coverage at borders, instant single span inside
+        dy_c = (y + 0.5) - cy
+        d2 = dy_c * dy_c * inv_ry2
+        if d2 >= 1.02:
+            # Check inner edge of row
+            d_near = min(abs(y - cy), abs(y + 1.0 - cy))
+            if d_near * d_near * inv_ry2 >= 1.0:
+                continue
+        # Sample 2 subrows for silky top/bottom curvature
+        span_lo = W
+        span_hi = 0
+        hits = []
+        for off in (0.25, 0.75):
+            dy = (y + off) - cy
+            val = 1.0 - dy * dy * inv_ry2
+            if val > 0.0:
+                dx = math.sqrt(val * rx2)
+                lx = max(0.0, cx - dx)
+                rx_e = min(float(W), cx + dx)
+                if rx_e > lx:
+                    hits.append((lx, rx_e))
+                    if int(lx) < span_lo:
+                        span_lo = int(lx)
+                    if int(rx_e) + 1 > span_hi:
+                        span_hi = int(rx_e) + 1
+        if not hits:
+            continue
+        if len(hits) == 2:
+            l0, r0 = hits[0]
+            l1, r1 = hits[1]
+            # Fast opaque middle
+            mid_l = int(math.ceil(max(l0, l1)))
+            mid_r = int(math.floor(min(r0, r1)))
+            if mid_r > mid_l:
+                _blend_span(buf, y, mid_l, mid_r, r, g, b, alpha, mask)
+                # Left & right feathered edges
+                outer_l = int(math.floor(min(l0, l1)))
+                for x in range(outer_l, mid_l):
+                    cov = 0.0
+                    for lx, rx_e in hits:
+                        lo = max(x, lx)
+                        hi = min(x + 1.0, rx_e)
+                        if hi > lo:
+                            cov += hi - lo
+                    a = int(alpha * cov * 0.5 + 0.5)
+                    if a > 0:
+                        _blend_span(buf, y, x, x + 1, r, g, b, a, mask)
+                outer_r = min(W, int(math.ceil(max(r0, r1))))
+                for x in range(mid_r, outer_r):
+                    cov = 0.0
+                    for lx, rx_e in hits:
+                        lo = max(x, lx)
+                        hi = min(x + 1.0, rx_e)
+                        if hi > lo:
+                            cov += hi - lo
+                    a = int(alpha * cov * 0.5 + 0.5)
+                    if a > 0:
+                        _blend_span(buf, y, x, x + 1, r, g, b, a, mask)
+                continue
+        # Thin top/bottom cap fallback
+        for x in range(span_lo, min(W, span_hi)):
+            cov = 0.0
+            for lx, rx_e in hits:
+                lo = max(x, lx)
+                hi = min(x + 1.0, rx_e)
+                if hi > lo:
+                    cov += hi - lo
+            a = int(alpha * cov * 0.5 + 0.5)
+            if a > 0:
+                _blend_span(buf, y, x, x + 1, r, g, b, a, mask)
+
+
+def fill_soft_ellipse(
+    buf: bytearray,
+    cx: float,
+    cy: float,
+    rx: float,
+    ry: float,
+    rgb: RGB,
+    peak_alpha: int,
+    power: float = 1.9,
+    mask: Mask | None = None,
+) -> None:
+    """Analytical ultra-smooth radial glow/shadow/blush (replaces GaussianBlur!)."""
+    if rx <= 0 or ry <= 0 or peak_alpha <= 0:
+        return
+    y0 = max(0, int(math.floor(cy - ry)))
+    y1 = min(H, int(math.ceil(cy + ry)) + 1)
+    x0_b = max(0, int(math.floor(cx - rx)))
+    x1_b = min(W, int(math.ceil(cx + rx)) + 1)
+    if mask is not None:
+        y0 = max(y0, mask.y0)
+        y1 = min(y1, mask.y0 + mask.h)
+        x0_b = max(x0_b, mask.x0)
+        x1_b = min(x1_b, mask.x0 + mask.w)
+    if x0_b >= x1_b or y0 >= y1:
+        return
+
+    r, g, b = rgb
+    inv_rx = 1.0 / rx
+    inv_ry = 1.0 / ry
+    # Precompute 256-entry falloff lookup table indexed by d^2 * 255
+    lut = [int(peak_alpha * ((1.0 - i / 255.0) ** power) + 0.5) for i in range(256)]
+    mdata = mask.data if mask is not None else None
+    mx0 = mask.x0 if mask is not None else 0
+    mw = mask.w if mask is not None else 0
+    my0 = mask.y0 if mask is not None else 0
+
+    for y in range(y0, y1):
+        ny = (y + 0.5 - cy) * inv_ry
+        ny2 = ny * ny
+        if ny2 >= 1.0:
+            continue
+        rem = math.sqrt(1.0 - ny2) * rx
+        xl = max(x0_b, int(math.floor(cx - rem)))
+        xr = min(x1_b, int(math.ceil(cx + rem)))
+        if xl >= xr:
+            continue
+        off = y * W3
+        p = off + xl * 3
+        if mdata is None:
+            for x in range(xl, xr):
+                nx = (x + 0.5 - cx) * inv_rx
+                d2 = nx * nx + ny2
+                if d2 < 1.0:
+                    a = lut[int(d2 * 255.0)]
+                    if a > 0:
+                        inv = 255 - a
+                        buf[p] = (r * a + buf[p] * inv) >> 8
+                        buf[p + 1] = (g * a + buf[p + 1] * inv) >> 8
+                        buf[p + 2] = (b * a + buf[p + 2] * inv) >> 8
+                p += 3
+        else:
+            mbase = (y - my0) * mw - mx0
+            for x in range(xl, xr):
+                mv = mdata[mbase + x]
+                if mv:
+                    nx = (x + 0.5 - cx) * inv_rx
+                    d2 = nx * nx + ny2
+                    if d2 < 1.0:
+                        a = (lut[int(d2 * 255.0)] * mv) // 255
+                        if a > 0:
+                            inv = 255 - a
+                            buf[p] = (r * a + buf[p] * inv) >> 8
+                            buf[p + 1] = (g * a + buf[p + 1] * inv) >> 8
+                            buf[p + 2] = (b * a + buf[p + 2] * inv) >> 8
+                p += 3
+
+
+def draw_ribbon(
+    buf: bytearray,
+    pts: list[Point],
+    w_start: float,
+    w_end: float,
+    rgb: RGB,
+    alpha: int = 255,
+    w_mid: float | None = None,
+    mask: Mask | None = None,
+    aa_rows: int = 2,
+) -> None:
+    if len(pts) < 2 or alpha <= 0:
+        return
+    poly = ribbon_polygon(pts, w_start, w_end, w_mid)
+    fill_poly(buf, poly, rgb, alpha=alpha, mask=mask, aa_rows=aa_rows)
+
+
+def draw_closed_outline(
+    buf: bytearray,
+    pts: list[Point],
+    width: float,
+    rgb: RGB,
+    alpha: int = 255,
+) -> None:
+    """Silky closed outline built as a closed ribbon with seamless wrap overlap."""
+    if len(pts) < 3 or alpha <= 0:
+        return
+    # Overlap first 6 points so seam merges seamlessly with zero notch!
+    wrapped = [*pts, *pts[:6]]
+    draw_ribbon(buf, wrapped, width, width, rgb, alpha=alpha, aa_rows=2)
+
+
+# ---------------------------------------------------------------------------
+# Scene layers
+# ---------------------------------------------------------------------------
+
+def lerp_rgb(c0: RGB, c1: RGB, t: float) -> RGB:
+    return (
+        int(c0[0] + (c1[0] - c0[0]) * t),
+        int(c0[1] + (c1[1] - c0[1]) * t),
+        int(c0[2] + (c1[2] - c0[2]) * t),
     )
-    bg.paste(wall, (0, 0))
-
-    # Subtle wainscoting stripes on teal wall
-    paint_over(
-        bg,
-        lambda d: [d.rectangle((S(x), 0, S(x + 44), horizon), fill=(16, 62, 74, 255)) for x in range(0, 1024, 96)],
-        alpha_scale=0.36,
-        blur=1.5,
-    )
-
-    # Soft aqua-teal spotlight glow behind the orange cat for instant thumbnail pop
-    bg.alpha_composite(draw_radial_glow(S(380), S(330), S(430), S(360), (76, 168, 178), 140, blur_radius=34))
-    # Subtle warm secondary bounce near upper-right steam zone
-    bg.alpha_composite(draw_radial_glow(S(780), S(490), S(210), S(220), (54, 128, 136), 65, blur_radius=28))
-
-    # Soft diagonal window light shaft entering upper-left (motivates cat's gaze!)
-    paint_over(
-        bg,
-        lambda d: (
-            d.polygon(sp([(-60, 0), (300, 0), (610, 610), (110, 610)]), fill=(214, 246, 236, 255)),
-        ),
-        alpha_scale=0.11,
-        blur=38,
-    )
-    paint_over(
-        bg,
-        lambda d: (
-            d.polygon(sp([(20, 0), (155, 0), (420, 610), (225, 610)]), fill=(246, 250, 230, 255)),
-        ),
-        alpha_scale=0.09,
-        blur=30,
-    )
-
-    # Subtle baseboard trim behind table edge
-    paint_over(bg, lambda d: d.rectangle((0, horizon - int(S(24)), CANVAS, horizon), fill=(16, 56, 68, 255)))
-    paint_over(
-        bg,
-        lambda d: d.line((0, horizon - int(S(24)), CANVAS, horizon - int(S(24))), fill=(64, 136, 148, 255), width=int(S(3))),
-        alpha_scale=0.55,
-    )
-    paint_over(
-        bg,
-        lambda d: d.rectangle((0, horizon - int(S(8)), CANVAS, horizon + int(S(2))), fill=(10, 34, 42, 255)),
-        alpha_scale=0.58,
-    )
-
-    # Pale warm cream tabletop for huge contrast with dark coffee, paw-prints & red mug
-    table = make_vertical_gradient(
-        CANVAS,
-        CANVAS - horizon,
-        [(0.0, TABLE_TOP), (0.45, TABLE_MID), (1.0, TABLE_BOT)],
-    )
-    bg.paste(table, (0, horizon))
-
-    # Subtle wood grain & perspective plank lines
-    def _draw_grain(d: ImageDraw.ImageDraw) -> None:
-        for y in range(612, 1020, 24):
-            phase = rng.uniform(0.0, math.tau)
-            amp = rng.uniform(1.0, 2.8)
-            pts = [(S(x), S(y + math.sin(x * 0.0075 + phase) * amp)) for x in range(-20, 1060, 110)]
-            d.line(catmull_rom_open(pts, 10), fill=(182, 152, 118, 255), width=int(S(rng.uniform(1.2, 2.4))))
-        for px0, px1 in ((60, -50), (355, 295), (735, 815)):
-            d.line(sp([(px0, 594), (px1, 1024)]), fill=(170, 142, 108, 255), width=int(S(2.0)))
-
-    paint_over(bg, _draw_grain, alpha_scale=0.23, blur=1.6)
-
-    # Soft diffused sunlight sheen washing gently across the left table (NO hard diagonal edge!)
-    paint_over(
-        bg,
-        lambda d: d.ellipse((S(-120), S(590), S(570), S(1080)), fill=(255, 250, 238, 255)),
-        alpha_scale=0.34,
-        blur=48,
-    )
-
-    # Crisp table edge highlight
-    paint_over(
-        bg,
-        lambda d: d.line((0, horizon, CANVAS, horizon), fill=(255, 248, 234, 255), width=int(S(3.5))),
-        alpha_scale=0.88,
-    )
-    paint_over(
-        bg,
-        lambda d: d.line((0, horizon + int(S(3.5)), CANVAS, horizon + int(S(3.5))), fill=(176, 144, 108, 255), width=int(S(2.5))),
-        alpha_scale=0.45,
-    )
-    return bg
 
 
-def draw_cat_tail(layer: Image.Image) -> None:
-    """Prim curled tabby tail wrapping neatly around the cat's left haunch."""
+def draw_background(buf: bytearray, rng: random.Random) -> None:
+    horizon = 594
+
+    # Deep slate-teal wall gradient
+    for y in range(horizon):
+        t = y / max(1, horizon - 1)
+        if t < 0.48:
+            c = lerp_rgb(WALL_DARK, WALL_MID, t / 0.48)
+        else:
+            c = lerp_rgb(WALL_MID, WALL_BOT, (t - 0.48) / 0.52)
+        buf[y * W3 : (y + 1) * W3] = _solid_row(*c)
+
+    # Subtle vertical wainscoting stripes
+    for x in range(0, W, 96):
+        x1 = min(W, x + 44)
+        for y in range(horizon):
+            _blend_span(buf, y, x, x1, 16, 62, 74, 52)
+
+    # Soft aqua-teal spotlight glow behind the orange cat (pops silhouette!)
+    fill_soft_ellipse(buf, 380, 330, 440, 370, (76, 168, 178), 118, power=1.75)
+    fill_soft_ellipse(buf, 780, 470, 210, 230, (54, 128, 136), 54, power=1.8)
+
+    # Soft diagonal sunlit window shaft from upper-left (motivates cat's gaze!)
+    for y in range(horizon):
+        t = y / horizon
+        left_e = -70.0 + 185.0 * t
+        right_e = 310.0 + 305.0 * t
+        cx = 0.5 * (left_e + right_e)
+        hw = 0.5 * (right_e - left_e)
+        x0 = max(0, int(left_e))
+        x1 = min(W, int(right_e))
+        off = y * W3
+        p = off + x0 * 3
+        for x in range(x0, x1):
+            d = abs(x - cx) / hw
+            if d < 1.0:
+                s = (1.0 - d * d)
+                a = int(32 * s * s)
+                if a > 0:
+                    inv = 255 - a
+                    buf[p] = (224 * a + buf[p] * inv) >> 8
+                    buf[p + 1] = (248 * a + buf[p + 1] * inv) >> 8
+                    buf[p + 2] = (238 * a + buf[p + 2] * inv) >> 8
+            p += 3
+
+    # Baseboard / wall trim molding
+    for y in range(horizon - 24, horizon):
+        _blend_span(buf, y, 0, W, 16, 56, 68, 255)
+    for y in range(horizon - 25, horizon - 22):
+        _blend_span(buf, y, 0, W, 64, 136, 148, 130)
+    for y in range(horizon - 8, horizon):
+        a = int(140 * ((y - (horizon - 8)) / 8.0))
+        _blend_span(buf, y, 0, W, 10, 34, 42, a)
+
+    # Pale warm cream tabletop (huge contrast for dark coffee, paw-prints & red mug!)
+    th = H - horizon
+    for y in range(horizon, H):
+        t = (y - horizon) / max(1, th - 1)
+        if t < 0.45:
+            c = lerp_rgb(TABLE_TOP, TABLE_MID, t / 0.45)
+        else:
+            c = lerp_rgb(TABLE_MID, TABLE_BOT, (t - 0.45) / 0.55)
+        buf[y * W3 : (y + 1) * W3] = _solid_row(*c)
+
+    # Subtle horizontal wood grain waves
+    for gy in range(614, 1018, 24):
+        phase = rng.uniform(0.0, math.tau)
+        amp = rng.uniform(1.0, 2.6)
+        pts = [(x, gy + math.sin(x * 0.0075 + phase) * amp) for x in range(-20, 1060, 110)]
+        draw_ribbon(buf, catmull_rom_open(pts, 8), 2.0, 2.0, (182, 152, 118), alpha=42, aa_rows=1)
+
+    # Perspective plank seams
+    for px0, px1 in ((60, -50), (355, 295), (735, 815)):
+        draw_ribbon(buf, [(px0, horizon), (px1, H)], 2.2, 2.6, (170, 142, 108), alpha=52, aa_rows=1)
+
+    # Soft diffused sunlight sheen washing gently across left cream tabletop
+    fill_soft_ellipse(buf, 220, 820, 420, 280, (255, 250, 238), 86, power=1.75)
+
+    # Crisp table horizon highlight
+    for y in range(horizon, horizon + 3):
+        _blend_span(buf, y, 0, W, 255, 248, 234, 210)
+    for y in range(horizon + 3, horizon + 5):
+        _blend_span(buf, y, 0, W, 176, 144, 108, 105)
+
+
+def draw_cat_tail(buf: bytearray) -> None:
     tail_pts = catmull_rom_closed(
-        sp([
-            (182, 660),
-            (116, 646),
-            (62, 682),
-            (46, 750),
-            (74, 812),
-            (146, 838),
-            (242, 834),
-            (284, 810),
-            (278, 772),
-            (236, 760),
-            (168, 766),
-            (126, 742),
-            (132, 706),
-            (172, 692),
-        ]),
-        samples_per_seg=14,
+        [
+            (182, 660), (116, 646), (62, 682), (46, 750), (74, 812), (146, 838),
+            (242, 834), (284, 810), (278, 772), (236, 760), (168, 766), (126, 742),
+            (132, 706), (172, 692),
+        ],
+        samples=10,
     )
-    mask = new_layer()
-    ImageDraw.Draw(mask).polygon(tail_pts, fill=(255, 255, 255, 255))
-
-    paint = new_layer()
-    ImageDraw.Draw(paint).polygon(tail_pts, fill=CAT_ORANGE)
-    # Soft bottom shadow & luminous top highlight
-    paint_over(paint, lambda d: d.ellipse((S(28), S(742), S(296), S(870)), fill=CAT_ORANGE_SHADE), alpha_scale=0.72, blur=10)
+    tmask = make_mask(tail_pts)
+    fill_poly(buf, tail_pts, CAT_ORANGE, 255)
+    fill_soft_ellipse(buf, 160, 804, 145, 68, CAT_ORANGE_SHADE, 185, power=1.5, mask=tmask)
     draw_ribbon(
-        paint,
-        catmull_rom_open(sp([(162, 654), (96, 672), (66, 728), (94, 788), (176, 808)]), 12),
-        S(20),
-        S(14),
-        (255, 178, 86, 175),
-        blur=5,
+        buf,
+        catmull_rom_open([(162, 654), (96, 672), (66, 728), (94, 788), (176, 808)], 10),
+        22, 16, (255, 180, 90), alpha=125, mask=tmask,
     )
-    # Clean tabby rings
     for spts in [
         [(108, 642), (118, 676), (104, 706)],
         [(48, 706), (92, 722), (124, 714)],
@@ -542,48 +843,30 @@ def draw_cat_tail(layer: Image.Image) -> None:
         [(90, 822), (128, 790), (154, 760)],
         [(162, 844), (184, 798), (190, 756)],
     ]:
-        draw_ribbon(paint, catmull_rom_open(sp(spts), 10), S(21), S(11), CAT_STRIPE)
-
-    # Cream tip
-    paint_over(paint, lambda d: d.ellipse((S(236), S(758), S(294), S(828)), fill=CAT_CREAM))
-    composite_masked(layer, paint, mask)
-    draw_closed_outline(layer, tail_pts, S(5.5), CAT_OUTLINE)
+        draw_ribbon(buf, catmull_rom_open(spts, 8), 21, 11, CAT_STRIPE, alpha=215, mask=tmask)
+    fill_ellipse(buf, 265, 793, 29, 35, CAT_CREAM, 255, mask=tmask)
+    draw_closed_outline(buf, tail_pts, 5.5, CAT_OUTLINE)
 
 
-def draw_cat_body_and_legs(layer: Image.Image) -> tuple[Image.Image, Image.Image]:
-    """Plump sitting orange tabby body with plush chest bib and seamless prim front legs."""
+def draw_cat_body_and_legs(buf: bytearray) -> tuple[Mask, Mask]:
     body_pts = catmull_rom_closed(
-        sp([
-            (238, 442),
-            (168, 530),
-            (122, 644),
-            (128, 756),
-            (192, 824),
-            (316, 832),
-            (464, 828),
-            (542, 780),
-            (560, 676),
-            (538, 550),
-            (494, 442),
-            (376, 418),
-        ]),
-        samples_per_seg=14,
+        [
+            (238, 442), (168, 530), (122, 644), (128, 756), (192, 824), (316, 832),
+            (464, 828), (542, 780), (560, 676), (538, 550), (494, 442), (376, 418),
+        ],
+        samples=10,
     )
-    body_mask = new_layer()
-    ImageDraw.Draw(body_mask).polygon(body_pts, fill=(255, 255, 255, 255))
+    body_mask = make_mask(body_pts)
+    fill_poly(buf, body_pts, CAT_ORANGE, 255)
 
-    paint = new_layer()
-    ImageDraw.Draw(paint).polygon(body_pts, fill=CAT_ORANGE)
+    # Rich directional marmalade volume shading
+    fill_soft_ellipse(buf, 190, 690, 150, 185, CAT_ORANGE_SHADE, 175, power=1.55, mask=body_mask)
+    fill_soft_ellipse(buf, 186, 715, 92, 125, CAT_ORANGE_DEEP, 110, power=1.65, mask=body_mask)
+    # Warm sunlit rim lights
+    draw_ribbon(buf, catmull_rom_open([(188, 514), (144, 618), (138, 718), (170, 782)], 10), 18, 12, (255, 206, 134), alpha=120, mask=body_mask)
+    draw_ribbon(buf, catmull_rom_open([(498, 474), (534, 578), (548, 678), (532, 756)], 10), 22, 13, (255, 194, 112), alpha=145, mask=body_mask)
 
-    # Soft directional body volume shading (NO muddy alpha holes!)
-    paint_over(paint, lambda d: d.ellipse((S(62), S(520), S(320), S(868)), fill=CAT_ORANGE_SHADE), alpha_scale=0.68, blur=18)
-    paint_over(paint, lambda d: d.ellipse((S(120), S(600), S(268), S(824)), fill=CAT_ORANGE_DEEP), alpha_scale=0.45, blur=16)
-
-    # Warm sunlit rim lights on left contour and right mug-side shoulder
-    draw_ribbon(paint, catmull_rom_open(sp([(188, 514), (144, 618), (138, 718), (170, 782)]), 12), S(16), S(10), (255, 206, 134, 150), blur=5)
-    draw_ribbon(paint, catmull_rom_open(sp([(498, 474), (534, 578), (548, 678), (532, 756)]), 12), S(20), S(12), (255, 192, 108, 175), blur=5)
-
-    # Tabby flank stripes
+    # Side tabby stripes
     for spts in [
         [(138, 572), (206, 554), (258, 566)],
         [(118, 636), (194, 620), (252, 636)],
@@ -592,191 +875,122 @@ def draw_cat_body_and_legs(layer: Image.Image) -> tuple[Image.Image, Image.Image
         [(558, 628), (506, 616), (474, 632)],
         [(556, 696), (512, 686), (486, 700)],
     ]:
-        draw_ribbon(paint, catmull_rom_open(sp(spts), 10), S(22), S(10), CAT_STRIPE)
+        draw_ribbon(buf, catmull_rom_open(spts, 8), 22, 10, CAT_STRIPE, alpha=215, mask=body_mask)
 
-    # Lush bright cream chest bib (extends cleanly behind upper front legs!)
+    # Lush bright white chest bib (high contrast for dark coffee splashes!)
     bib_pts = catmull_rom_closed(
-        sp([
-            (286, 444),
-            (254, 512),
-            (244, 586),
-            (258, 668),
-            (286, 722),
-            (336, 742),
-            (388, 748),
-            (440, 738),
-            (484, 706),
-            (504, 632),
-            (504, 536),
-            (474, 448),
-            (384, 424),
-        ]),
-        samples_per_seg=12,
+        [
+            (286, 444), (254, 512), (244, 586), (258, 668), (286, 722),
+            (336, 742), (388, 748), (440, 738), (484, 706), (504, 632),
+            (504, 536), (474, 448), (384, 424),
+        ],
+        samples=10,
     )
-    paint_over(paint, lambda d: d.polygon([(x, y + S(12)) for x, y in bib_pts], fill=(138, 54, 14, 255)), alpha_scale=0.35, blur=9)
-    paint_over(paint, lambda d: d.polygon(bib_pts, fill=CAT_CREAM))
-    # Subtle soft contour shadow on left side of bib & under chin
-    paint_over(paint, lambda d: d.ellipse((S(212), S(470), S(320), S(740)), fill=CAT_CREAM_SHADE), alpha_scale=0.52, blur=12)
-    paint_over(paint, lambda d: d.ellipse((S(214), S(390), S(544), S(506)), fill=(138, 66, 32, 255)), alpha_scale=0.28, blur=12)
+    fill_soft_ellipse(buf, 376, 600, 142, 165, (138, 54, 14), 72, power=1.9, mask=body_mask)
+    fill_poly(buf, bib_pts, CAT_CREAM, 255, mask=body_mask)
+    # Soft contour shade along left edge of chest bib + chin cast shadow
+    bib_mask = make_mask(bib_pts)
+    fill_soft_ellipse(buf, 256, 605, 62, 145, CAT_CREAM_SHADE, 145, power=1.6, mask=bib_mask)
+    fill_soft_ellipse(buf, 379, 448, 165, 62, (138, 66, 32), 78, power=1.8, mask=body_mask)
 
-    composite_masked(layer, paint, body_mask)
-    draw_closed_outline(layer, body_pts, S(6.0), CAT_OUTLINE)
+    draw_closed_outline(buf, body_pts, 6.0, CAT_OUTLINE)
 
-    # --- SEAMLESS PRIM FRONT LEGS (no flat horizontal seam, natural curved fluff!) ---
-    # Viewer's left leg (spotless clean angel paw)
+    # --- PRIM FRONT LEGS NEATLY TOGETHER ---
     left_leg_pts = catmull_rom_closed(
-        sp([
-            (292, 650),
-            (280, 718),
-            (276, 774),
-            (272, 814),
-            (292, 836),
-            (334, 840),
-            (374, 832),
-            (386, 804),
-            (382, 748),
-            (380, 686),
-            (376, 650),
-            (334, 646),
-        ]),
-        samples_per_seg=12,
+        [
+            (292, 650), (280, 718), (276, 774), (272, 814), (292, 836),
+            (334, 840), (374, 832), (386, 804), (382, 748), (380, 686),
+            (376, 650), (334, 646),
+        ],
+        samples=10,
     )
-    # Viewer's right leg (THE GUILTY COFFEE-DRENCHED PAW!)
     right_leg_pts = catmull_rom_closed(
-        sp([
-            (398, 648),
-            (394, 702),
-            (396, 750),
-            (392, 806),
-            (408, 836),
-            (454, 840),
-            (496, 832),
-            (508, 802),
-            (498, 750),
-            (486, 694),
-            (476, 648),
-            (436, 644),
-        ]),
-        samples_per_seg=12,
+        [
+            (398, 648), (394, 702), (396, 750), (392, 806), (408, 836),
+            (454, 840), (496, 832), (508, 802), (498, 750), (486, 694),
+            (476, 648), (436, 644),
+        ],
+        samples=10,
     )
 
-    # Soft dividing crease shadow between tucked front legs
-    paint_over(layer, lambda d: d.ellipse((S(370), S(652), S(408), S(844)), fill=(120, 74, 42, 255)), alpha_scale=0.34, blur=6)
+    # Soft dividing crease shadow between front legs
+    fill_soft_ellipse(buf, 389, 748, 22, 98, (120, 74, 42), 92, power=1.8)
 
     for is_right, leg_pts in ((False, left_leg_pts), (True, right_leg_pts)):
-        lmask = new_layer()
-        ImageDraw.Draw(lmask).polygon(leg_pts, fill=(255, 255, 255, 255))
-        lp = new_layer()
-        # Clean bright cream socks rising naturally into soft orange outer leg fur!
-        ImageDraw.Draw(lp).polygon(leg_pts, fill=CAT_CREAM)
-
+        lmask = make_mask(leg_pts)
+        fill_poly(buf, leg_pts, CAT_CREAM, 255)
         if not is_right:
-            # Subtle orange tabby cuff along outer edge fading cleanly into chest bib!
-            paint_over(lp, lambda d: d.polygon(catmull_rom_closed(sp([(262, 650), (336, 650), (344, 720), (262, 726)]), 10), fill=CAT_ORANGE), alpha_scale=0.92, blur=8)
-            paint_over(lp, lambda d: d.ellipse((S(246), S(640), S(316), S(855)), fill=CAT_CREAM_SHADE), alpha_scale=0.58, blur=9)
-            draw_ribbon(lp, catmull_rom_open(sp([(276, 672), (312, 676), (338, 670)]), 8), S(14), S(6), CAT_STRIPE_SOFT, blur=1.0)
-            draw_ribbon(lp, catmull_rom_open(sp([(274, 706), (310, 710), (334, 704)]), 8), S(12), S(5), CAT_STRIPE_SOFT, blur=1.0)
-            # Soft seamless white chest-fluff top transition
-            paint_over(lp, lambda d: d.ellipse((S(284), S(620), S(396), S(672)), fill=CAT_CREAM), alpha_scale=0.98, blur=10)
+            # Soft orange cuff fading smoothly into chest bib
+            fill_soft_ellipse(buf, 294, 684, 52, 42, CAT_ORANGE, 225, power=1.45, mask=lmask)
+            fill_soft_ellipse(buf, 276, 755, 36, 95, CAT_CREAM_SHADE, 130, power=1.55, mask=lmask)
+            draw_ribbon(buf, catmull_rom_open([(276, 672), (312, 676), (338, 670)], 6), 14, 6, CAT_STRIPE_SOFT, alpha=165, mask=lmask)
+            draw_ribbon(buf, catmull_rom_open([(274, 706), (310, 710), (334, 704)], 6), 12, 5, CAT_STRIPE_SOFT, alpha=155, mask=lmask)
+            fill_soft_ellipse(buf, 340, 644, 58, 28, CAT_CREAM, 245, power=1.4, mask=lmask)
         else:
-            paint_over(lp, lambda d: d.polygon(catmull_rom_closed(sp([(442, 648), (508, 648), (512, 716), (434, 708)]), 10), fill=CAT_ORANGE), alpha_scale=0.92, blur=8)
-            paint_over(lp, lambda d: d.ellipse((S(382), S(640), S(424), S(855)), fill=CAT_CREAM_SHADE), alpha_scale=0.52, blur=9)
-            draw_ribbon(lp, catmull_rom_open(sp([(492, 670), (460, 674), (436, 668)]), 8), S(14), S(6), CAT_STRIPE_SOFT, blur=1.0)
-            draw_ribbon(lp, catmull_rom_open(sp([(496, 702), (462, 706), (438, 700)]), 8), S(12), S(5), CAT_STRIPE_SOFT, blur=1.0)
-            paint_over(lp, lambda d: d.ellipse((S(384), S(618), S(482), S(672)), fill=CAT_CREAM), alpha_scale=0.98, blur=10)
+            fill_soft_ellipse(buf, 476, 680, 50, 38, CAT_ORANGE, 225, power=1.45, mask=lmask)
+            fill_soft_ellipse(buf, 400, 750, 26, 95, CAT_CREAM_SHADE, 120, power=1.55, mask=lmask)
+            draw_ribbon(buf, catmull_rom_open([(492, 670), (460, 674), (436, 668)], 6), 14, 6, CAT_STRIPE_SOFT, alpha=165, mask=lmask)
+            draw_ribbon(buf, catmull_rom_open([(496, 702), (462, 706), (438, 700)], 6), 12, 5, CAT_STRIPE_SOFT, alpha=155, mask=lmask)
+            fill_soft_ellipse(buf, 434, 642, 52, 28, CAT_CREAM, 245, power=1.4, mask=lmask)
 
-        composite_masked(layer, lp, lmask)
-
-        # Crisp outline strictly along sides & rounded toes — open seamless top!
+        # Open-top crisp leg outline (leaves plush chest transition seamless!)
         n_pts = len(leg_pts)
         arc_pts = leg_pts[int(n_pts * 0.05) : int(n_pts * 0.87)]
-        draw_ribbon(layer, arc_pts, S(5.5), S(5.5), CAT_OUTLINE)
+        draw_ribbon(buf, arc_pts, 5.5, 5.5, CAT_OUTLINE)
 
         if not is_right:
             for tx in (306, 334, 358):
-                draw_ribbon(
-                    layer,
-                    catmull_rom_open(sp([(tx, 804), (tx - 2, 822), (tx + 3, 836)]), 6),
-                    S(4.2),
-                    S(3.4),
-                    CAT_OUTLINE,
-                )
+                draw_ribbon(buf, catmull_rom_open([(tx, 804), (tx - 2, 822), (tx + 3, 836)], 5), 4.2, 3.4, CAT_OUTLINE)
 
-    right_paw_mask = new_layer()
-    ImageDraw.Draw(right_paw_mask).polygon(right_leg_pts, fill=(255, 255, 255, 255))
+    right_paw_mask = make_mask(right_leg_pts)
     return body_mask, right_paw_mask
 
 
-def draw_cat_head(layer: Image.Image) -> Image.Image:
-    """Huge adorable orange tabby head with iconic innocent 'Who, me?' denial."""
-    left_ear = catmull_rom_closed(sp([(184, 224), (164, 92), (194, 54), (242, 70), (314, 140)]), 14)
-    right_ear = catmull_rom_closed(sp([(432, 138), (498, 62), (546, 48), (578, 86), (566, 218)]), 14)
+def draw_cat_head(buf: bytearray) -> Mask:
+    # Back ears
+    left_ear = catmull_rom_closed([(184, 224), (164, 92), (194, 54), (242, 70), (314, 140)], 10)
+    right_ear = catmull_rom_closed([(432, 138), (498, 62), (546, 48), (578, 86), (566, 218)], 10)
 
     for is_right, ear_pts in ((False, left_ear), (True, right_ear)):
-        emask = new_layer()
-        ImageDraw.Draw(emask).polygon(ear_pts, fill=(255, 255, 255, 255))
-        ep = new_layer()
-        ImageDraw.Draw(ep).polygon(ear_pts, fill=CAT_ORANGE)
+        emask = make_mask(ear_pts)
+        fill_poly(buf, ear_pts, CAT_ORANGE, 255)
         if is_right:
-            paint_over(ep, lambda d: d.polygon(sp([(518, 44), (588, 68), (580, 226), (528, 206)]), fill=CAT_ORANGE_LIGHT), alpha_scale=0.85, blur=6)
-            inner = catmull_rom_closed(sp([(458, 142), (506, 82), (538, 76), (554, 112), (542, 196)]), 10)
-            inner2 = catmull_rom_closed(sp([(486, 146), (514, 96), (536, 100), (538, 176)]), 8)
-            tuft = catmull_rom_closed(sp([(472, 142), (512, 126), (504, 152), (528, 146), (518, 174), (468, 178)]), 6)
+            fill_soft_ellipse(buf, 558, 128, 46, 98, CAT_ORANGE_LIGHT, 200, power=1.4, mask=emask)
+            inner = catmull_rom_closed([(458, 142), (506, 82), (538, 76), (554, 112), (542, 196)], 8)
+            inner2 = catmull_rom_closed([(486, 146), (514, 96), (536, 100), (538, 176)], 6)
+            tuft = catmull_rom_closed([(472, 142), (512, 126), (504, 152), (528, 146), (518, 174), (468, 178)], 5)
         else:
-            paint_over(ep, lambda d: d.polygon(sp([(154, 80), (206, 46), (208, 226), (160, 226)]), fill=CAT_ORANGE_SHADE), alpha_scale=0.72, blur=6)
-            inner = catmull_rom_closed(sp([(206, 196), (190, 110), (204, 78), (236, 86), (288, 144)]), 10)
-            inner2 = catmull_rom_closed(sp([(216, 178), (212, 104), (236, 102), (266, 148)]), 8)
-            tuft = catmull_rom_closed(sp([(258, 146), (226, 132), (234, 156), (212, 154), (224, 180), (270, 182)]), 6)
-        paint_over(ep, lambda d: d.polygon(inner, fill=EAR_PINK))
-        paint_over(ep, lambda d: d.polygon(inner2, fill=EAR_PINK_DEEP), alpha_scale=0.75, blur=3)
-        paint_over(ep, lambda d: d.polygon(tuft, fill=CAT_CREAM))
-        composite_masked(layer, ep, emask)
-        draw_closed_outline(layer, ear_pts, S(6.0), CAT_OUTLINE)
+            fill_soft_ellipse(buf, 180, 142, 42, 92, CAT_ORANGE_SHADE, 180, power=1.4, mask=emask)
+            inner = catmull_rom_closed([(206, 196), (190, 110), (204, 78), (236, 86), (288, 144)], 8)
+            inner2 = catmull_rom_closed([(216, 178), (212, 104), (236, 102), (266, 148)], 6)
+            tuft = catmull_rom_closed([(258, 146), (226, 132), (234, 156), (212, 154), (224, 180), (270, 182)], 5)
+        fill_poly(buf, inner, EAR_PINK, 255, mask=emask)
+        fill_poly(buf, inner2, EAR_PINK_DEEP, 185, mask=emask)
+        fill_poly(buf, tuft, CAT_CREAM, 255, mask=emask)
+        draw_closed_outline(buf, ear_pts, 6.0, CAT_OUTLINE)
 
-    # Plump fluffy head silhouette (softer rounded cheek tufts!)
+    # Plump fluffy head silhouette
     head_pts = catmull_rom_closed(
-        sp([
-            (374, 116),
-            (268, 134),
-            (194, 192),
-            (158, 268),
-            (136, 314),
-            (154, 344),
-            (146, 376),
-            (196, 424),
-            (284, 466),
-            (378, 474),
-            (476, 462),
-            (558, 418),
-            (608, 372),
-            (594, 338),
-            (618, 304),
-            (592, 256),
-            (552, 182),
-            (476, 128),
-        ]),
-        samples_per_seg=14,
+        [
+            (374, 116), (268, 134), (194, 192), (158, 268), (136, 314), (154, 344),
+            (146, 376), (196, 424), (284, 466), (378, 474), (476, 462), (558, 418),
+            (608, 372), (594, 338), (618, 304), (592, 256), (552, 182), (476, 128),
+        ],
+        samples=10,
     )
-    head_mask = new_layer()
-    ImageDraw.Draw(head_mask).polygon(head_pts, fill=(255, 255, 255, 255))
+    head_mask = make_mask(head_pts)
+    fill_poly(buf, head_pts, CAT_ORANGE, 255)
 
-    hp = new_layer()
-    ImageDraw.Draw(hp).polygon(head_pts, fill=CAT_ORANGE)
-
-    # Rich luminous marmalade facial shading (zero alpha holes!)
-    paint_over(hp, lambda d: d.ellipse((S(96), S(200), S(320), S(496)), fill=CAT_ORANGE_SHADE), alpha_scale=0.52, blur=24)
-    paint_over(hp, lambda d: d.ellipse((S(250), S(96), S(590), S(320)), fill=CAT_ORANGE_HI), alpha_scale=0.45, blur=24)
-    # Warm sunlit crown & right-cheek rim light
+    # Rich luminous marmalade volume shading
+    fill_soft_ellipse(buf, 206, 350, 135, 160, CAT_ORANGE_SHADE, 135, power=1.55, mask=head_mask)
+    fill_soft_ellipse(buf, 420, 206, 185, 120, CAT_ORANGE_HI, 115, power=1.65, mask=head_mask)
     draw_ribbon(
-        hp,
-        catmull_rom_open(sp([(444, 130), (526, 168), (582, 244), (602, 300)]), 10),
-        S(18),
-        S(10),
-        (255, 212, 132, 165),
-        blur=4,
+        buf,
+        catmull_rom_open([(444, 130), (526, 168), (582, 244), (602, 300)], 8),
+        18, 10, (255, 212, 132), alpha=155, mask=head_mask,
     )
 
-    # Crisp marmalade forehead "M" tabby stripes
+    # Forehead "M" tabby markings
     for mpts in [
         [(374, 122), (375, 174), (374, 206)],
         [(334, 126), (344, 174), (348, 202)],
@@ -784,7 +998,7 @@ def draw_cat_head(layer: Image.Image) -> Image.Image:
         [(290, 144), (312, 180), (324, 204)],
         [(458, 140), (434, 178), (422, 202)],
     ]:
-        draw_ribbon(hp, catmull_rom_open(sp(mpts), 10), S(20), S(9), CAT_STRIPE)
+        draw_ribbon(buf, catmull_rom_open(mpts, 8), 20, 9, CAT_STRIPE, alpha=215, mask=head_mask)
 
     # Cheek tabby markings
     for cpts in [
@@ -793,397 +1007,216 @@ def draw_cat_head(layer: Image.Image) -> Image.Image:
         [(586, 260), (546, 270), (522, 282)],
         [(596, 306), (552, 310), (524, 318)],
     ]:
-        draw_ribbon(hp, catmull_rom_open(sp(cpts), 10), S(16), S(7), CAT_STRIPE)
+        draw_ribbon(buf, catmull_rom_open(cpts, 8), 16, 7, CAT_STRIPE, alpha=215, mask=head_mask)
 
-    # Bright fluffy cream muzzle pad
+    # Cream muzzle & chin pad
     muzzle_pts = catmull_rom_closed(
-        sp([
-            (374, 324),
-            (322, 344),
-            (254, 384),
-            (266, 434),
-            (324, 466),
-            (380, 472),
-            (442, 464),
-            (494, 428),
-            (500, 380),
-            (428, 342),
-        ]),
-        samples_per_seg=12,
+        [
+            (374, 324), (322, 344), (254, 384), (266, 434), (324, 466),
+            (380, 472), (442, 464), (494, 428), (500, 380), (428, 342),
+        ],
+        samples=10,
     )
-    paint_over(hp, lambda d: d.polygon(muzzle_pts, fill=CAT_CREAM))
-    # Subtle soft chin shadow
-    paint_over(hp, lambda d: d.ellipse((S(310), S(434), S(448), S(486)), fill=CAT_CREAM_SHADE), alpha_scale=0.68, blur=8)
+    fill_poly(buf, muzzle_pts, CAT_CREAM, 255, mask=head_mask)
+    muzzle_mask = make_mask(muzzle_pts)
+    fill_soft_ellipse(buf, 378, 462, 74, 26, CAT_CREAM_SHADE, 165, power=1.6, mask=muzzle_mask)
 
-    # Bright rosy innocent blush ovals under both eyes!
-    paint_over(
-        hp,
-        lambda d: (
-            d.ellipse((S(186), S(348), S(278), S(400)), fill=(*BLUSH_RGB, 255)),
-            d.ellipse((S(472), S(342), S(564), S(394)), fill=(*BLUSH_RGB, 255)),
-        ),
-        alpha_scale=0.58,
-        blur=12,
-    )
+    # Rosy innocent blush ovals under both eyes
+    fill_soft_ellipse(buf, 232, 374, 54, 32, BLUSH_RGB, 145, power=1.75, mask=head_mask)
+    fill_soft_ellipse(buf, 518, 368, 54, 32, BLUSH_RGB, 145, power=1.75, mask=head_mask)
 
-    composite_masked(layer, hp, head_mask)
-    draw_closed_outline(layer, head_pts, S(6.2), CAT_OUTLINE)
+    draw_closed_outline(buf, head_pts, 6.2, CAT_OUTLINE)
 
-    # --- HUGE ROUND GLOSSY EYES (STRONG SIDE-EYE AWAY TO UPPER-LEFT!) ---
-    eye_specs = [
-        # (cx, cy, rx, ry, gaze_dx, gaze_dy)
-        (292, 294, 66, 70, -21, -13),
-        (458, 288, 66, 70, -21, -13),
-    ]
-    for cx, cy, rx, ry, gdx, gdy in eye_specs:
-        # Soft warm socket contour shadow
-        paint_over(
-            layer,
-            lambda d, cx=cx, cy=cy, rx=rx, ry=ry: d.ellipse(
-                (S(cx - rx - 7), S(cy - ry - 6), S(cx + rx + 7), S(cy + ry + 6)),
-                fill=(136, 52, 16, 255),
-            ),
-            alpha_scale=0.32,
-            blur=7,
-        )
+    # --- HUGE ROUND GLOSSY GREEN EYES GLANCING HARD UPPER-LEFT ---
+    for cx, cy, rx, ry, gdx, gdy in ((292, 294, 66, 70, -21, -13), (458, 288, 66, 70, -21, -13)):
+        fill_soft_ellipse(buf, cx, cy, rx + 10, ry + 10, (136, 52, 16), 88, power=2.0)
 
-        epoly = ellipse_pts(S(cx), S(cy), S(rx), S(ry))
-        emask = new_layer()
-        ImageDraw.Draw(emask).polygon(epoly, fill=(255, 255, 255, 255))
-
-        epaint = new_layer()
-        ImageDraw.Draw(epaint).polygon(epoly, fill=EYE_SCLERA)
-        # Soft cool top lid cast shadow inside sclera
-        paint_over(
-            epaint,
-            lambda d, cx=cx, cy=cy, rx=rx, ry=ry: d.ellipse(
-                (S(cx - rx - 10), S(cy - ry - 26), S(cx + rx + 10), S(cy - ry + 26)),
-                fill=(186, 198, 206, 255),
-            ),
-            alpha_scale=0.45,
-            blur=7,
-        )
+        epoly = ellipse_pts(cx, cy, rx, ry, n=52)
+        emask = make_mask(epoly)
+        fill_poly(buf, epoly, EYE_SCLERA, 255)
+        # Cool subtle upper-lid shadow inside sclera
+        fill_soft_ellipse(buf, cx, cy - ry + 4, rx + 6, 30, (186, 198, 206), 125, power=1.7, mask=emask)
 
         ix, iy = cx + gdx, cy + gdy
-        ir_r = 45
-        paint_over(epaint, lambda d, ix=ix, iy=iy: d.ellipse((S(ix - ir_r), S(iy - ir_r), S(ix + ir_r), S(iy + ir_r)), fill=EYE_IRIS_OUTER))
-        paint_over(epaint, lambda d, ix=ix, iy=iy: d.ellipse((S(ix - ir_r + 5), S(iy - ir_r + 9), S(ix + ir_r - 5), S(iy + ir_r - 3)), fill=EYE_IRIS_INNER))
-        paint_over(
-            epaint,
-            lambda d, ix=ix, iy=iy: d.ellipse((S(ix - ir_r - 2), S(iy - ir_r - 8), S(ix + ir_r + 2), S(iy - 2)), fill=(28, 76, 42, 255)),
-            alpha_scale=0.42,
-            blur=4,
-        )
-        # Massive innocent black pupil
-        pr = 31
-        paint_over(epaint, lambda d, ix=ix, iy=iy: d.ellipse((S(ix - pr), S(iy - pr), S(ix + pr), S(iy + pr)), fill=EYE_PUPIL))
+        fill_ellipse(buf, ix, iy, 45, 45, EYE_IRIS_OUTER, 255, mask=emask)
+        fill_ellipse(buf, ix, iy + 3, 40, 39, EYE_IRIS_INNER, 255, mask=emask)
+        fill_soft_ellipse(buf, ix, iy - 24, 44, 24, (28, 76, 42), 115, power=1.6, mask=emask)
+        fill_ellipse(buf, ix, iy, 31, 31, EYE_PUPIL, 255, mask=emask)
         # Sparkling Puss-in-Boots catchlights
-        paint_over(
-            epaint,
-            lambda d, ix=ix, iy=iy: (
-                d.ellipse((S(ix - 21), S(iy - 23), S(ix + 1), S(iy - 1)), fill=(255, 255, 255, 255)),
-                d.ellipse((S(ix + 9), S(iy + 10), S(ix + 21), S(iy + 22)), fill=(255, 255, 255, 240)),
-                d.ellipse((S(ix - 24), S(iy + 6), S(ix - 17), S(iy + 13)), fill=(255, 255, 255, 200)),
-            ),
-        )
+        fill_ellipse(buf, ix - 10, iy - 12, 11, 11, (255, 255, 255), 255, mask=emask)
+        fill_ellipse(buf, ix + 15, iy + 16, 6, 6, (255, 255, 255), 240, mask=emask)
+        fill_ellipse(buf, ix - 20.5, iy + 9.5, 3.5, 3.5, (255, 255, 255), 205, mask=emask)
 
-        composite_masked(layer, epaint, emask)
-        draw_closed_outline(layer, epoly, S(4.8), CAT_OUTLINE)
-        # Smooth exact-contour upper eyelid sweep (zero glasses-frame corners!)
+        draw_closed_outline(buf, epoly, 4.8, CAT_OUTLINE)
+        # Exact-contour tapered upper eyelid sweep
         lid_pts = [
-            (S(cx + rx * math.cos(math.radians(a))), S(cy + ry * math.sin(math.radians(a)) - 1.2))
+            (cx + rx * math.cos(math.radians(a)), cy + ry * math.sin(math.radians(a)) - 1.2)
             for a in range(-162, -16, 4)
         ]
-        draw_ribbon(layer, lid_pts, S(4.5), S(5.5), (50, 20, 10, 255), w_mid=S(11.0))
+        draw_ribbon(buf, lid_pts, 4.5, 5.5, (50, 20, 10), alpha=255, w_mid=11.0)
 
-    # --- RAISED, SOFT PLEADING INNOCENT EYEBROWS ("Who, me??") ---
-    lbrow = catmull_rom_open(sp([(218, 208), (254, 180), (308, 170), (344, 182)]), 10)
-    rbrow = catmull_rom_open(sp([(526, 200), (490, 174), (436, 166), (402, 178)]), 10)
-    draw_ribbon(layer, lbrow, S(6.5), S(10.5), CAT_OUTLINE, w_mid=S(11.0))
-    draw_ribbon(layer, rbrow, S(6.5), S(10.5), CAT_OUTLINE, w_mid=S(11.0))
+    # Raised pleading innocent eyebrows ("Who, me??")
+    draw_ribbon(buf, catmull_rom_open([(218, 208), (254, 180), (308, 170), (344, 182)], 8), 6.5, 10.5, CAT_OUTLINE, w_mid=11.0)
+    draw_ribbon(buf, catmull_rom_open([(526, 200), (490, 174), (436, 166), (402, 178)], 8), 6.5, 10.5, CAT_OUTLINE, w_mid=11.0)
 
-    # --- NOSE & PRIM LITTLE "ω" MOUTH ---
-    nose_pts = catmull_rom_closed(sp([(352, 356), (376, 352), (400, 356), (384, 380), (376, 384), (368, 380)]), 10)
-    paint_over(layer, lambda d: d.polygon(nose_pts, fill=NOSE_PINK))
-    paint_over(layer, lambda d: d.ellipse((S(363), S(356), S(380), S(366)), fill=(255, 206, 202, 255)), alpha_scale=0.72)
-    draw_closed_outline(layer, nose_pts, S(3.8), CAT_OUTLINE)
+    # Coral-pink nose + polite tiny "ω" mouth
+    nose_pts = catmull_rom_closed([(352, 356), (376, 352), (400, 356), (384, 380), (376, 384), (368, 380)], 8)
+    fill_poly(buf, nose_pts, NOSE_PINK, 255)
+    fill_ellipse(buf, 371.5, 361, 8.5, 5.0, (255, 206, 202), 185)
+    draw_closed_outline(buf, nose_pts, 3.8, CAT_OUTLINE)
 
-    lmouth = catmull_rom_open(sp([(376, 384), (374, 405), (355, 419), (336, 411)]), 10)
-    rmouth = catmull_rom_open(sp([(376, 384), (378, 405), (397, 417), (416, 407)]), 10)
-    draw_open_stroke(layer, lmouth, S(4.8), CAT_OUTLINE)
-    draw_open_stroke(layer, rmouth, S(4.8), CAT_OUTLINE)
+    draw_ribbon(buf, catmull_rom_open([(376, 384), (374, 405), (355, 419), (336, 411)], 8), 4.8, 4.8, CAT_OUTLINE)
+    draw_ribbon(buf, catmull_rom_open([(376, 384), (378, 405), (397, 417), (416, 407)], 8), 4.8, 4.8, CAT_OUTLINE)
 
     # Whisker follicle dots
-    paint_over(
-        layer,
-        lambda d: [
-            d.ellipse((S(dx - 3.2), S(dy - 3.2), S(dx + 3.2), S(dy + 3.2)), fill=(166, 110, 76, 255))
-            for dx, dy in ((310, 388), (326, 396), (306, 408), (442, 384), (426, 392), (446, 404))
-        ],
-        alpha_scale=0.65,
-    )
+    for dx, dy in ((310, 388), (326, 396), (306, 408), (442, 384), (426, 392), (446, 404)):
+        fill_ellipse(buf, dx, dy, 3.2, 3.2, (166, 110, 76), 165)
 
     # Crisp curving cream whiskers
-    whiskers = [
+    for wpts in (
         [(296, 386), (206, 366), (112, 364)],
         [(292, 400), (196, 400), (104, 418)],
         [(298, 414), (210, 428), (134, 464)],
         [(456, 382), (552, 360), (640, 356)],
         [(460, 396), (556, 392), (646, 406)],
         [(452, 410), (540, 426), (610, 458)],
-    ]
-    for wpts in whiskers:
-        curve = catmull_rom_open(sp(wpts), 12)
-        aa = 0.45 if SCALE == 1 else 0.0
-        draw_ribbon(layer, curve, S(5.6), S(2.8), (88, 44, 24, 145), blur=aa)
-        draw_ribbon(layer, curve, S(3.4), S(1.6), (255, 250, 240, 250), blur=aa)
+    ):
+        curve = catmull_rom_open(wpts, 10)
+        draw_ribbon(buf, curve, 5.6, 2.8, (88, 44, 24), alpha=145)
+        draw_ribbon(buf, curve, 3.4, 1.6, (255, 250, 240), alpha=250)
 
     return head_mask
 
 
-def draw_coffee_spill_and_mug(layer: Image.Image) -> None:
-    """Enlarged freshly toppled cherry-red ceramic mug spilling silky hot espresso."""
-    # --- 1. ORGANIC GLOSSY ESPRESSO PUDDLE ---
+def draw_coffee_spill_and_mug(buf: bytearray) -> None:
+    # Organic glossy espresso puddle
     puddle_pts = catmull_rom_closed(
-        sp([
-            (674, 658),
-            (626, 680),
-            (588, 728),
-            (604, 774),
-            (658, 804),
-            (726, 838),
-            (812, 858),
-            (906, 846),
-            (976, 802),
-            (998, 738),
-            (964, 678),
-            (902, 646),
-            (818, 636),
-            (730, 644),
-        ]),
-        samples_per_seg=14,
+        [
+            (674, 658), (626, 680), (588, 728), (604, 774), (658, 804), (726, 838),
+            (812, 858), (906, 846), (976, 802), (998, 738), (964, 678), (902, 646),
+            (818, 636), (730, 644),
+        ],
+        samples=10,
     )
-    pmask = new_layer()
-    ImageDraw.Draw(pmask).polygon(puddle_pts, fill=(255, 255, 255, 255))
+    pmask = make_mask(puddle_pts)
 
-    # Subtle wet amber edge bleed outside puddle
-    paint_over(layer, lambda d: d.polygon(puddle_pts, fill=(138, 72, 32, 255)), alpha_scale=0.55, blur=3.5)
+    # Subtle outer wet amber bleed
+    outer_pts = [(795 + (x - 795) * 1.025, 746 + (y - 746) * 1.03) for x, y in puddle_pts]
+    fill_poly(buf, outer_pts, (138, 72, 32), alpha=110)
 
-    pp = new_layer()
-    ImageDraw.Draw(pp).polygon(puddle_pts, fill=COFFEE_EDGE)
-    inset_pts = [(S(795) + (x - S(795)) * 0.94, S(742) + (y - S(742)) * 0.91) for x, y in puddle_pts]
-    paint_over(pp, lambda d: d.polygon(inset_pts, fill=COFFEE_MID))
-    deep_pts = [(S(760) + (x - S(760)) * 0.72, S(728) + (y - S(728)) * 0.68) for x, y in puddle_pts]
-    paint_over(pp, lambda d: d.polygon(deep_pts, fill=COFFEE_DEEP))
+    fill_poly(buf, puddle_pts, COFFEE_EDGE, 255)
+    inset_pts = [(795 + (x - 795) * 0.94, 742 + (y - 742) * 0.91) for x, y in puddle_pts]
+    fill_poly(buf, inset_pts, COFFEE_MID, 255, mask=pmask)
+    deep_pts = [(760 + (x - 760) * 0.72, 728 + (y - 728) * 0.68) for x, y in puddle_pts]
+    fill_poly(buf, deep_pts, COFFEE_DEEP, 255, mask=pmask)
 
-    # Silky smooth crema swirls (ZERO beading!)
-    draw_ribbon(
-        pp,
-        catmull_rom_open(sp([(658, 712), (682, 764), (760, 796), (854, 784)]), 14),
-        S(10),
-        S(2),
-        (190, 118, 56, 130),
-        w_mid=S(14),
-        blur=1.5,
-    )
-    draw_ribbon(
-        pp,
-        catmull_rom_open(sp([(740, 822), (836, 840), (924, 816)]), 14),
-        S(7),
-        S(2),
-        (182, 110, 50, 115),
-        w_mid=S(11),
-        blur=1.5,
-    )
+    # Silky crema swirls
+    draw_ribbon(buf, catmull_rom_open([(658, 712), (682, 764), (760, 796), (854, 784)], 10), 10, 2, (190, 118, 56), alpha=130, w_mid=14, mask=pmask)
+    draw_ribbon(buf, catmull_rom_open([(740, 822), (836, 840), (924, 816)], 10), 7, 2, (182, 110, 50), alpha=115, w_mid=11, mask=pmask)
 
-    # Warm cherry-red ceramic bounce shimmer reflected inside the fresh dark espresso!
-    paint_over(pp, lambda d: d.ellipse((S(696), S(656), S(920), S(748)), fill=(214, 54, 40, 255)), alpha_scale=0.38, blur=14)
+    # Warm cherry-red ceramic bounce shimmer reflected inside dark coffee!
+    fill_soft_ellipse(buf, 808, 702, 120, 50, (214, 54, 40), 102, power=1.7, mask=pmask)
 
-    # Crisp window specular crescent reflections on liquid surface
-    paint_over(
-        pp,
-        lambda d: (
-            d.polygon(catmull_rom_closed(sp([(632, 742), (656, 732), (684, 750), (652, 766)]), 10), fill=COFFEE_SPEC),
-            d.polygon(catmull_rom_closed(sp([(892, 792), (948, 764), (964, 778), (906, 810)]), 10), fill=COFFEE_SPEC),
-            d.ellipse((S(762), S(812), S(788), S(824)), fill=COFFEE_SPEC),
-        ),
-        alpha_scale=0.80,
-    )
-    composite_masked(layer, pp, pmask)
+    # Crisp window specular highlights on liquid surface
+    fill_poly(buf, catmull_rom_closed([(632, 742), (656, 732), (684, 750), (652, 766)], 8), COFFEE_SPEC, alpha=205, mask=pmask)
+    fill_poly(buf, catmull_rom_closed([(892, 792), (948, 764), (964, 778), (906, 810)], 8), COFFEE_SPEC, alpha=200, mask=pmask)
+    fill_ellipse(buf, 775, 818, 13, 6, COFFEE_SPEC, alpha=195, mask=pmask)
 
     # Scattered small fresh coffee splash dots around puddle
     for dx, dy, rx, ry in (
-        (574, 710, 9.5, 6.0),
-        (558, 736, 5.2, 3.8),
-        (596, 808, 10.5, 6.5),
-        (632, 824, 6.0, 4.2),
-        (736, 872, 7.5, 5.0),
-        (878, 878, 9.5, 5.8),
-        (964, 846, 7.5, 4.8),
-        (990, 672, 6.5, 4.5),
-        (628, 642, 6.5, 4.2),
+        (574, 710, 9.5, 6.0), (558, 736, 5.2, 3.8), (596, 808, 10.5, 6.5),
+        (632, 824, 6.0, 4.2), (736, 872, 7.5, 5.0), (878, 878, 9.5, 5.8),
+        (964, 846, 7.5, 4.8), (990, 672, 6.5, 4.5), (628, 642, 6.5, 4.2),
     ):
-        paint_over(
-            layer,
-            lambda d, dx=dx, dy=dy, rx=rx, ry=ry: (
-                d.ellipse((S(dx - rx), S(dy - ry), S(dx + rx), S(dy + ry)), fill=COFFEE_MID),
-                d.ellipse((S(dx - rx * 0.48), S(dy - ry * 0.52), S(dx - rx * 0.02), S(dy - ry * 0.08)), fill=COFFEE_SPEC),
-            ),
-        )
+        fill_ellipse(buf, dx, dy, rx, ry, COFFEE_MID, 255)
+        fill_ellipse(buf, dx - rx * 0.25, dy - ry * 0.30, rx * 0.24, ry * 0.22, COFFEE_SPEC, 220)
 
     # Grounded contact shadow beneath the toppled mug
-    paint_over(layer, lambda d: d.ellipse((S(686), S(640), S(976), S(726)), fill=(26, 10, 5, 255)), alpha_scale=0.62, blur=12)
+    fill_soft_ellipse(buf, 830, 684, 152, 48, (26, 10, 5), 165, power=1.75)
 
-    # --- 2. ENLARGED CHERRY-RED CERAMIC MUG (TOPPLED ON ITS SIDE!) ---
-    handle_outer = catmull_rom_closed(
-        sp([
-            (768, 496),
-            (772, 420),
-            (836, 386),
-            (906, 412),
-            (932, 480),
-            (918, 548),
-            (886, 542),
-            (896, 482),
-            (876, 438),
-            (836, 424),
-            (806, 448),
-            (806, 498),
-        ]),
-        samples_per_seg=12,
+    # --- ENLARGED TOPPLED CHERRY-RED CERAMIC MUG ---
+    handle_pts = catmull_rom_closed(
+        [
+            (768, 496), (772, 420), (836, 386), (906, 412), (932, 480), (918, 548),
+            (886, 542), (896, 482), (876, 438), (836, 424), (806, 448), (806, 498),
+        ],
+        samples=10,
     )
-    hmask = new_layer()
-    ImageDraw.Draw(hmask).polygon(handle_outer, fill=(255, 255, 255, 255))
-    hp = new_layer()
-    ImageDraw.Draw(hp).polygon(handle_outer, fill=MUG_RED)
-    hhl = catmull_rom_open(sp([(788, 446), (828, 400), (886, 416), (912, 470)]), 12)
-    draw_ribbon(hp, hhl, S(14), S(9), MUG_RED_BRIGHT, w_mid=S(16))
-    draw_ribbon(hp, hhl, S(6), S(3), (255, 192, 180, 210), w_mid=S(7))
-    composite_masked(layer, hp, hmask)
-    draw_closed_outline(layer, handle_outer, S(5.5), MUG_OUTLINE)
+    hmask = make_mask(handle_pts)
+    fill_poly(buf, handle_pts, MUG_RED, 255)
+    hhl = catmull_rom_open([(788, 446), (828, 400), (886, 416), (912, 470)], 10)
+    draw_ribbon(buf, hhl, 14, 9, MUG_RED_BRIGHT, alpha=255, w_mid=16, mask=hmask)
+    draw_ribbon(buf, hhl, 6, 3, (255, 192, 180), alpha=210, w_mid=7, mask=hmask)
+    draw_closed_outline(buf, handle_pts, 5.5, MUG_OUTLINE)
 
     barrel_pts = catmull_rom_closed(
-        sp([
-            (730, 484),
-            (848, 496),
-            (950, 520),
-            (974, 566),
-            (968, 646),
-            (930, 692),
-            (824, 698),
-            (708, 684),
-            (684, 640),
-            (688, 542),
-        ]),
-        samples_per_seg=12,
+        [
+            (730, 484), (848, 496), (950, 520), (974, 566), (968, 646),
+            (930, 692), (824, 698), (708, 684), (684, 640), (688, 542),
+        ],
+        samples=10,
     )
-    bmask = new_layer()
-    ImageDraw.Draw(bmask).polygon(barrel_pts, fill=(255, 255, 255, 255))
-    bp = new_layer()
-    ImageDraw.Draw(bp).polygon(barrel_pts, fill=MUG_RED)
+    bmask = make_mask(barrel_pts)
+    fill_poly(buf, barrel_pts, MUG_RED, 255)
 
-    # Smooth curved underside shading
-    paint_over(bp, lambda d: d.polygon(catmull_rom_closed(sp([(680, 616), (824, 632), (982, 624), (982, 720), (678, 720)]), 10), fill=MUG_RED_SHADE), alpha_scale=0.90, blur=8)
-    paint_over(bp, lambda d: d.polygon(catmull_rom_closed(sp([(680, 664), (824, 676), (968, 664), (968, 722), (678, 722)]), 10), fill=MUG_RED_DEEP), alpha_scale=0.88, blur=6)
+    # Smooth curved underside ceramic shading
+    fill_poly(buf, catmull_rom_closed([(680, 618), (824, 634), (982, 626), (982, 720), (678, 720)], 8), MUG_RED_SHADE, 215, mask=bmask)
+    fill_poly(buf, catmull_rom_closed([(680, 664), (824, 676), (968, 664), (968, 722), (678, 722)], 8), MUG_RED_DEEP, 215, mask=bmask)
+    fill_soft_ellipse(buf, 830, 634, 165, 36, MUG_RED_SHADE, 145, power=1.7, mask=bmask)
 
-    # Silky curved ceramic gloss bar (ZERO beading!)
-    gloss_band = catmull_rom_closed(sp([(748, 510), (928, 538), (934, 564), (744, 536)]), 10)
-    paint_over(bp, lambda d: d.polygon(gloss_band, fill=MUG_RED_BRIGHT))
-    draw_ribbon(
-        bp,
-        catmull_rom_open(sp([(760, 522), (848, 534), (918, 548)]), 12),
-        S(11),
-        S(6),
-        (255, 224, 214, 225),
-        w_mid=S(13),
-    )
-    # Soft warm bounce strip along lower ceramic belly
-    draw_ribbon(
-        bp,
-        catmull_rom_open(sp([(746, 672), (838, 682), (914, 672)]), 10),
-        S(8),
-        S(6),
-        (232, 92, 78, 125),
-        blur=2.5,
-    )
-    composite_masked(layer, bp, bmask)
-    draw_closed_outline(layer, barrel_pts, S(6.0), MUG_OUTLINE)
+    # Silky curved ceramic gloss highlight bar
+    fill_poly(buf, catmull_rom_closed([(748, 510), (928, 538), (934, 564), (744, 536)], 8), MUG_RED_BRIGHT, 255, mask=bmask)
+    draw_ribbon(buf, catmull_rom_open([(760, 522), (848, 534), (918, 548)], 10), 11, 6, (255, 224, 214), alpha=225, w_mid=13, mask=bmask)
+    draw_ribbon(buf, catmull_rom_open([(746, 672), (838, 682), (914, 672)], 8), 8, 6, (232, 92, 78), alpha=120, mask=bmask)
+    draw_closed_outline(buf, barrel_pts, 6.0, MUG_OUTLINE)
 
-    # Thick elliptical cream-rimmed mug mouth facing viewer-left into spill
-    rim_outer = ellipse_pts(S(712), S(586), S(45), S(102), angle_deg=6)
-    rim_inner = ellipse_pts(S(718), S(586), S(32), S(87), angle_deg=6)
-    paint_over(layer, lambda d: d.polygon(rim_outer, fill=MUG_RIM_CREAM))
-    draw_closed_outline(layer, rim_outer, S(5.5), MUG_OUTLINE)
+    # Thick elliptical cream-rimmed mug opening facing viewer-left into spill
+    rim_outer = ellipse_pts(712, 586, 45, 102, angle_deg=6, n=52)
+    rim_inner = ellipse_pts(718, 586, 32, 87, angle_deg=6, n=48)
+    fill_poly(buf, rim_outer, MUG_RIM_CREAM, 255)
+    draw_closed_outline(buf, rim_outer, 5.5, MUG_OUTLINE)
 
-    imask = new_layer()
-    ImageDraw.Draw(imask).polygon(rim_inner, fill=(255, 255, 255, 255))
-    ip = new_layer()
-    ImageDraw.Draw(ip).polygon(rim_inner, fill=MUG_RIM_SHADE)
-    paint_over(ip, lambda d: d.ellipse((S(694), S(512), S(778), S(676)), fill=MUG_INSIDE_DARK))
-    # Remaining tilted espresso pool inside mouth
-    paint_over(
-        ip,
-        lambda d: d.polygon(catmull_rom_closed(sp([(678, 586), (730, 598), (764, 628), (744, 680), (688, 670)]), 10), fill=COFFEE_DEEP),
-    )
-    draw_ribbon(ip, catmull_rom_open(sp([(692, 600), (724, 610), (748, 626)]), 10), S(5.0), S(3.0), (186, 114, 56, 200))
-    composite_masked(layer, ip, imask)
-    draw_closed_outline(layer, rim_inner, S(3.2), (108, 68, 52, 205))
+    imask = make_mask(rim_inner)
+    fill_poly(buf, rim_inner, MUG_RIM_SHADE, 255)
+    fill_ellipse(buf, 736, 594, 42, 82, MUG_INSIDE_DARK, 255, mask=imask)
+    fill_poly(buf, catmull_rom_closed([(678, 586), (730, 598), (764, 628), (744, 680), (688, 670)], 8), COFFEE_DEEP, 255, mask=imask)
+    draw_ribbon(buf, catmull_rom_open([(692, 600), (724, 610), (748, 626)], 8), 5.0, 3.0, COFFEE_CREMA, alpha=205, mask=imask)
+    draw_closed_outline(buf, rim_inner, 3.2, (108, 68, 52), alpha=205)
 
-    # --- 3. SILKY POURING LIQUID TONGUE CONNECTING MUG TO PUDDLE ---
+    # Silky pouring espresso ribbon connecting mug mouth to puddle
     pour_pts = catmull_rom_closed(
-        sp([
-            (698, 596),
-            (676, 616),
-            (654, 658),
-            (646, 706),
-            (654, 738),
-            (714, 742),
-            (736, 718),
-            (734, 668),
-            (736, 622),
-            (718, 596),
-        ]),
-        samples_per_seg=14,
+        [
+            (698, 596), (676, 616), (654, 658), (646, 706), (654, 738),
+            (714, 742), (736, 718), (734, 668), (736, 622), (718, 596),
+        ],
+        samples=10,
     )
-    paint_over(layer, lambda d: d.polygon(pour_pts, fill=COFFEE_MID))
-    pour_core = catmull_rom_closed(
-        sp([(706, 612), (682, 642), (674, 694), (684, 728), (720, 724), (722, 672)]),
-        12,
-    )
-    paint_over(layer, lambda d: d.polygon(pour_core, fill=COFFEE_DEEP))
-    # Silky curved window highlight ribbon gliding down the pour stream!
-    draw_ribbon(
-        layer,
-        catmull_rom_open(sp([(700, 614), (680, 648), (674, 694)]), 12),
-        S(9.0),
-        S(2.5),
-        (255, 244, 224, 225),
-        w_mid=S(7.5),
-    )
+    fill_poly(buf, pour_pts, COFFEE_MID, 255)
+    pour_core = catmull_rom_closed([(706, 612), (682, 642), (674, 694), (684, 728), (720, 724), (722, 672)], 10)
+    fill_poly(buf, pour_core, COFFEE_DEEP, 255)
+    draw_ribbon(buf, catmull_rom_open([(700, 614), (680, 648), (674, 694)], 10), 9.0, 2.5, COFFEE_SPEC, alpha=225, w_mid=7.5)
 
 
 def draw_paw_print(
-    target: Image.Image,
+    buf: bytearray,
     cx: float,
     cy: float,
     scale: float,
     angle_deg: float,
     alpha: int,
 ) -> None:
-    """Stamp an unmistakable chunky cat paw-print with toe beans aimed along angle_deg."""
     ang = math.radians(angle_deg)
     ca, sa = math.cos(ang), math.sin(ang)
 
-    def xform(lx: float, ly: float) -> Point:
-        return (S((lx * ca - ly * sa) * scale + cx), S((lx * sa + ly * ca) * scale + cy))
+    def xf(lx: float, ly: float) -> Point:
+        return ((lx * ca - ly * sa) * scale + cx, (lx * sa + ly * ca) * scale + cy)
 
     pad_local = [
         (0, 14), (-16, 18), (-24, 8), (-18, -6), (-8, -11),
         (0, -13), (8, -11), (18, -6), (24, 8), (16, 18),
     ]
-    pad_pts = catmull_rom_closed([xform(px, py) for px, py in pad_local], 8)
-    pad_bleed = catmull_rom_closed([xform(px * 1.11, py * 1.11) for px, py in pad_local], 8)
-
+    pad_pts = catmull_rom_closed([xf(px, py) for px, py in pad_local], 6)
+    pad_bleed = catmull_rom_closed([xf(px * 1.12, py * 1.12) for px, py in pad_local], 6)
     toes = [
         (-22, -16, 8.2, 10.6, -24),
         (-8, -28, 8.4, 11.4, -8),
@@ -1191,131 +1224,89 @@ def draw_paw_print(
         (22, -16, 8.2, 10.6, 24),
     ]
 
-    # Subtle outer wet amber bleed
-    def _bleed(d: ImageDraw.ImageDraw) -> None:
-        d.polygon(pad_bleed, fill=(138, 72, 30, 255))
-        for tx, ty, rx, ry, tang in toes:
-            tcx, tcy = xform(tx, ty)
-            d.polygon(ellipse_pts(tcx, tcy, S(rx * scale * 1.14), S(ry * scale * 1.14), angle_deg + tang, 22), fill=(138, 72, 30, 255))
+    bleed_a = int(alpha * 0.45)
+    fill_poly(buf, pad_bleed, (138, 72, 30), alpha=bleed_a, aa_rows=1)
+    for tx, ty, rx, ry, tang in toes:
+        tcx, tcy = xf(tx, ty)
+        fill_poly(buf, ellipse_pts(tcx, tcy, rx * scale * 1.14, ry * scale * 1.14, angle_deg + tang, 18), (138, 72, 30), alpha=bleed_a, aa_rows=1)
 
-    paint_over(target, _bleed, alpha_scale=(alpha / 255.0) * 0.48, blur=0.8)
+    fill_poly(buf, pad_pts, COFFEE_MID, alpha=alpha)
+    for tx, ty, rx, ry, tang in toes:
+        tcx, tcy = xf(tx, ty)
+        fill_poly(buf, ellipse_pts(tcx, tcy, rx * scale, ry * scale, angle_deg + tang, 20), COFFEE_MID, alpha=alpha)
 
-    # Rich crisp espresso paw pad & toe beans
-    def _core(d: ImageDraw.ImageDraw) -> None:
-        d.polygon(pad_pts, fill=COFFEE_MID)
-        for tx, ty, rx, ry, tang in toes:
-            tcx, tcy = xform(tx, ty)
-            d.polygon(ellipse_pts(tcx, tcy, S(rx * scale), S(ry * scale), angle_deg + tang, 22), fill=COFFEE_MID)
-
-    paint_over(target, _core, alpha_scale=alpha / 255.0)
-
-    # Tiny subtle wet gloss glint on upper-left of main pad and toe beans
     if alpha > 170:
-        def _gloss(d: ImageDraw.ImageDraw) -> None:
-            hx, hy = xform(-6, -1)
-            d.ellipse((hx - S(3.8 * scale), hy - S(2.5 * scale), hx + S(3.8 * scale), hy + S(2.5 * scale)), fill=COFFEE_SPEC)
-            for tx, ty, _, _, _ in toes:
-                hx, hy = xform(tx - 2.0, ty - 2.6)
-                d.ellipse((hx - S(1.8 * scale), hy - S(1.5 * scale), hx + S(1.8 * scale), hy + S(1.5 * scale)), fill=COFFEE_SPEC)
-
-        paint_over(target, _gloss, alpha_scale=(alpha / 255.0) * 0.56)
+        ga = int(alpha * 0.56)
+        hx, hy = xf(-6, -1)
+        fill_ellipse(buf, hx, hy, 3.8 * scale, 2.5 * scale, COFFEE_SPEC, alpha=ga)
+        for tx, ty, _, _, _ in toes:
+            hx, hy = xf(tx - 2.0, ty - 2.6)
+            fill_ellipse(buf, hx, hy, 1.8 * scale, 1.5 * scale, COFFEE_SPEC, alpha=ga)
 
 
 def draw_evidence(
-    layer: Image.Image,
-    head_mask: Image.Image,
-    body_mask: Image.Image,
-    right_paw_mask: Image.Image,
+    buf: bytearray,
+    head_mask: Mask,
+    body_mask: Mask,
+    right_paw_mask: Mask,
     rng: random.Random,
 ) -> None:
-    """The Smoking Gun: crisp paw-print trail, drenched dripping paw, organic coffee splashes."""
-    # --- 1. UNMISTAKABLE 4-PRINT COFFEE TRAIL FROM SPILL EDGE -> SOAKED PAW ---
-    prints = [
-        (716, 868, 0.90, -124, 248),  # emerging straight from the coffee puddle
+    # 1. Crisp 4-print coffee paw-print trail from spill -> soaked dripping paw
+    for px, py, sc, ang, al in (
+        (716, 868, 0.90, -124, 248),
         (648, 922, 0.96, -108, 240),
         (558, 944, 0.98, -70, 234),
-        (456, 916, 0.96, -20, 246),   # cleanly separated below the soaked paw & dripping drop!
-    ]
-    for px, py, sc, ang, al in prints:
-        draw_paw_print(layer, px, py, sc, ang, al)
+        (456, 916, 0.96, -20, 246),
+    ):
+        draw_paw_print(buf, px, py, sc, ang, al)
 
-    # --- 2. SMALL FRESH POOL & SPLASH RING BELOW THE DRIPPING PAW ---
-    # Lifted paw ends at y≈840, leaving a bright crisp cream stage for hanging drips & falling drop!
-    under_paw = catmull_rom_closed(
-        sp([(398, 840), (420, 830), (476, 830), (514, 840), (510, 854), (476, 862), (422, 858), (394, 850)]),
-        10,
-    )
-    paint_over(layer, lambda d: d.polygon(under_paw, fill=(138, 70, 28, 255)), alpha_scale=0.62, blur=1.2)
-    inner_pool = [(S(454) + (x - S(454)) * 0.88, S(845) + (y - S(845)) * 0.82) for x, y in under_paw]
-    paint_over(layer, lambda d: d.polygon(inner_pool, fill=COFFEE_DEEP))
-    paint_over(layer, lambda d: d.ellipse((S(422), S(840), S(444), S(847)), fill=COFFEE_SPEC), alpha_scale=0.68)
+    # 2. Small fresh pool & splash ring right beneath the soaked paw
+    under_paw = catmull_rom_closed([(398, 840), (420, 830), (476, 830), (514, 840), (510, 854), (476, 862), (422, 858), (394, 850)], 8)
+    fill_poly(buf, under_paw, (138, 70, 28), alpha=150)
+    inner_pool = [(454 + (x - 454) * 0.88, 845 + (y - 845) * 0.82) for x, y in under_paw]
+    fill_poly(buf, inner_pool, COFFEE_DEEP, alpha=255)
+    fill_ellipse(buf, 433, 843.5, 11, 3.5, COFFEE_SPEC, alpha=175)
 
-    # Fresh splash dot directly beneath the mid-air falling drop (clean cream gap around it!)
-    paint_over(layer, lambda d: d.ellipse((S(500), S(882), S(528), S(894)), fill=COFFEE_MID))
-    paint_over(layer, lambda d: d.ellipse((S(506), S(885), S(516), S(889)), fill=COFFEE_SPEC), alpha_scale=0.72)
+    # Splash dot beneath mid-air falling teardrop
+    fill_ellipse(buf, 514, 888, 14, 6, COFFEE_MID, 255)
+    fill_ellipse(buf, 511, 887, 5, 2, COFFEE_SPEC, alpha=185)
 
-    # --- 3. RIGHT FRONT PAW DRENCHED IN GLOSSY ESPRESSO ---
-    wet_paw = new_layer()
+    # 3. Right front paw drenched in glossy dark espresso
     drench_pts = catmull_rom_closed(
-        sp([
-            (384, 728),
-            (404, 744),
-            (418, 720),
-            (434, 754),
-            (450, 714),
-            (468, 748),
-            (484, 722),
-            (504, 738),
-            (518, 846),
-            (382, 846),
-        ]),
-        10,
+        [
+            (384, 728), (404, 744), (418, 720), (434, 754), (450, 714),
+            (468, 748), (484, 722), (504, 738), (518, 846), (382, 846),
+        ],
+        samples=8,
     )
-    # Translucent amber wet-fur capillary stain creeping slightly up the white sock!
-    paint_over(wet_paw, lambda d: d.polygon([(x, y - S(12)) for x, y in drench_pts], fill=(156, 82, 34, 255)), alpha_scale=0.62, blur=2.2)
-    paint_over(wet_paw, lambda d: d.polygon(drench_pts, fill=COFFEE_MID))
-    paint_over(
-        wet_paw,
-        lambda d: d.polygon(catmull_rom_closed(sp([(386, 762), (448, 754), (512, 760), (518, 846), (384, 846)]), 10), fill=COFFEE_DEEP),
-    )
-    # Subtle wet toe dividers so the paw shape still reads unmistakably as a cat paw!
+    stain_up = [(x, y - 12) for x, y in drench_pts]
+    fill_poly(buf, stain_up, (156, 82, 34), alpha=145, mask=right_paw_mask)
+    fill_poly(buf, drench_pts, COFFEE_MID, 255, mask=right_paw_mask)
+    fill_poly(buf, catmull_rom_closed([(386, 762), (448, 754), (512, 760), (518, 846), (384, 846)], 8), COFFEE_DEEP, 255, mask=right_paw_mask)
     for tx in (428, 454, 480):
-        draw_ribbon(
-            wet_paw,
-            catmull_rom_open(sp([(tx, 804), (tx - 2, 820), (tx + 3, 834)]), 6),
-            S(4.6),
-            S(3.4),
-            (18, 6, 3, 255),
-        )
-    # Contoured liquid specular reflections (curved, glossy — reads WET espresso, not brown fur!)
-    draw_ribbon(wet_paw, catmull_rom_open(sp([(480, 750), (492, 780), (488, 808)]), 10), S(9.0), S(3.0), (255, 244, 224, 200), w_mid=S(8.5))
-    draw_ribbon(wet_paw, catmull_rom_open(sp([(414, 758), (416, 778), (420, 796)]), 10), S(6.5), S(2.5), (255, 244, 224, 130), w_mid=S(5.5))
-    paint_over(wet_paw, lambda d: d.ellipse((S(472), S(814), S(488), S(824)), fill=COFFEE_SPEC), alpha_scale=0.72)
+        draw_ribbon(buf, catmull_rom_open([(tx, 804), (tx - 2, 820), (tx + 3, 834)], 5), 4.6, 3.4, (18, 6, 3), mask=right_paw_mask)
+    # Contoured liquid specular highlights (reads WET espresso!)
+    draw_ribbon(buf, catmull_rom_open([(480, 750), (492, 780), (488, 808)], 8), 9.0, 3.0, COFFEE_SPEC, alpha=200, w_mid=8.5, mask=right_paw_mask)
+    draw_ribbon(buf, catmull_rom_open([(414, 758), (416, 778), (420, 796)], 8), 6.5, 2.5, COFFEE_SPEC, alpha=130, w_mid=5.5, mask=right_paw_mask)
+    fill_ellipse(buf, 480, 819, 8, 5, COFFEE_SPEC, alpha=185, mask=right_paw_mask)
 
-    composite_masked(layer, wet_paw, right_paw_mask)
-
-    # Thick glossy hanging coffee drips right off the soaked paw cuff & toes!
-    for hdpts in [
+    # Thick glossy hanging coffee drips right off the soaked paw
+    for hdpts in (
         [(498, 808), (512, 828), (513, 844), (504, 852), (496, 842), (494, 824)],
         [(460, 824), (468, 840), (464, 854), (454, 854), (450, 840)],
         [(412, 824), (418, 838), (414, 848), (404, 846), (402, 834)],
-    ]:
-        poly = catmull_rom_closed(sp(hdpts), 8)
-        paint_over(layer, lambda d, poly=poly: d.polygon(poly, fill=COFFEE_DEEP))
+    ):
+        fill_poly(buf, catmull_rom_closed(hdpts, 6), COFFEE_DEEP, 255)
         cx, cy = hdpts[2]
-        paint_over(layer, lambda d, cx=cx, cy=cy: d.ellipse((S(cx - 5.2), S(cy - 9.0), S(cx - 1.5), S(cy - 3.6)), fill=COFFEE_SPEC), alpha_scale=0.80)
+        fill_ellipse(buf, cx - 3.3, cy - 6.3, 1.9, 2.7, COFFEE_SPEC, alpha=205)
 
-    # Plump mid-air falling teardrop clearly suspended over clean cream!
-    mid_drop = catmull_rom_closed(
-        sp([(514, 850), (522, 864), (520, 874), (514, 878), (508, 874), (506, 864)]),
-        8,
-    )
-    paint_over(layer, lambda d: d.polygon(mid_drop, fill=COFFEE_MID))
-    paint_over(layer, lambda d: d.ellipse((S(510), S(864), S(515), S(870)), fill=COFFEE_SPEC), alpha_scale=0.84)
+    # Plump mid-air falling teardrop cleanly suspended over cream
+    mid_drop = catmull_rom_closed([(514, 850), (522, 864), (520, 874), (514, 878), (508, 874), (506, 864)], 6)
+    fill_poly(buf, mid_drop, COFFEE_MID, 255)
+    fill_ellipse(buf, 512.5, 867, 2.5, 3.0, COFFEE_SPEC, alpha=215)
 
-    # --- 4. NATURAL ORGANIC COFFEE SPLASHES ON WHITE CHEST BIB (CLEAR OF LEG SEAM!) ---
-    chest_splat = new_layer()
-    chest_blobs = [
+    # 4. Natural organic coffee splashes on white chest bib
+    for sx, sy, rx, ry, rot, lobes, wob in (
         (456, 534, 24, 15, -24, 10, 0.28),
         (428, 560, 10, 7.5, 18, 8, 0.22),
         (484, 558, 9.5, 7.0, -22, 8, 0.22),
@@ -1324,139 +1315,186 @@ def draw_evidence(
         (382, 552, 5.5, 4.2, -18, 7, 0.20),
         (418, 492, 5.2, 3.8, -24, 6, 0.20),
         (492, 588, 5.8, 7.2, -8, 7, 0.22),
-    ]
-    for sx, sy, rx, ry, rot, lobes, wob in chest_blobs:
-        poly = make_splat_polygon(sx, sy, rx, ry, rot, rng, lobes=lobes, wobble=wob)
-        paint_over(chest_splat, lambda d, poly=poly: d.polygon(poly, fill=COFFEE_MID))
+    ):
+        poly = make_splat_pts(sx, sy, rx, ry, rot, rng, lobes=lobes, wobble=wob)
+        fill_poly(buf, poly, COFFEE_MID, 255, mask=body_mask)
         if rx > 9:
-            paint_over(
-                chest_splat,
-                lambda d, sx=sx, sy=sy, rx=rx, ry=ry: d.ellipse(
-                    (S(sx - rx * 0.45), S(sy - ry * 0.45), S(sx - rx * 0.12), S(sy - ry * 0.10)),
-                    fill=COFFEE_SPEC,
-                ),
-                alpha_scale=0.60,
-            )
+            fill_ellipse(buf, sx - rx * 0.28, sy - ry * 0.28, rx * 0.17, ry * 0.17, COFFEE_SPEC, alpha=155, mask=body_mask)
+    draw_ribbon(buf, catmull_rom_open([(454, 536), (458, 564), (456, 594)], 8), 10, 7, COFFEE_DEEP, w_mid=5.5, mask=body_mask)
+    fill_ellipse(buf, 456.5, 596, 5.5, 6.0, COFFEE_DEEP, 255, mask=body_mask)
+    fill_ellipse(buf, 455.2, 594, 1.8, 2.0, COFFEE_SPEC, alpha=165, mask=body_mask)
+    draw_ribbon(buf, catmull_rom_open([(470, 542), (474, 560), (476, 578)], 8), 6.5, 5.0, COFFEE_DEEP, w_mid=4.0, mask=body_mask)
+    for fpts in ([(470, 526), (488, 512)], [(438, 526), (414, 512)], [(466, 542), (486, 550)]):
+        draw_ribbon(buf, fpts, 6, 2, COFFEE_MID, mask=body_mask)
 
-    # Single bold curved espresso drip + one slender shorter drip (organic, not mushroom-like!)
-    draw_ribbon(chest_splat, catmull_rom_open(sp([(454, 536), (458, 564), (456, 594)]), 10), S(10), S(7), COFFEE_DEEP, w_mid=S(5.5))
-    paint_over(chest_splat, lambda d: d.ellipse((S(451), S(590), S(462), S(602)), fill=COFFEE_DEEP))
-    paint_over(chest_splat, lambda d: d.ellipse((S(453.5), S(592), S(457), S(596)), fill=COFFEE_SPEC), alpha_scale=0.65)
-    draw_ribbon(chest_splat, catmull_rom_open(sp([(470, 542), (474, 560), (476, 578)]), 10), S(6.5), S(5.0), COFFEE_DEEP, w_mid=S(4.0))
-    # Tiny crisp flick arcs radiating from mug side
-    for fpts in [
-        [(470, 526), (488, 512)],
-        [(438, 526), (414, 512)],
-        [(466, 542), (486, 550)],
-    ]:
-        draw_ribbon(chest_splat, fpts, S(6), S(2), COFFEE_MID)
-    composite_masked(layer, chest_splat, body_mask)
-
-    # --- 5. CHEEKY ORGANIC COFFEE SPLASHES ON MUG-SIDE CHEEK ---
-    cheek_splat = new_layer()
-    cheek_blobs = [
+    # 5. Cheeky organic coffee splashes on mug-side cheek
+    for sx, sy, rx, ry, rot, lobes, wob in (
         (522, 384, 15, 9.5, -24, 9, 0.28),
         (548, 362, 8.5, 5.5, -34, 7, 0.24),
         (494, 412, 9.5, 11, 14, 8, 0.24),
         (534, 422, 6.5, 7.5, -8, 7, 0.22),
         (474, 376, 5.2, 4.0, -20, 6, 0.22),
-        (410, 392, 5.2, 3.8, -14, 6, 0.18),  # tiny comedic speck near nose!
-    ]
-    for sx, sy, rx, ry, rot, lobes, wob in cheek_blobs:
-        poly = make_splat_polygon(sx, sy, rx, ry, rot, rng, lobes=lobes, wobble=wob)
-        paint_over(cheek_splat, lambda d, poly=poly: d.polygon(poly, fill=COFFEE_DEEP))
+        (410, 392, 5.2, 3.8, -14, 6, 0.18),
+    ):
+        poly = make_splat_pts(sx, sy, rx, ry, rot, rng, lobes=lobes, wobble=wob)
+        fill_poly(buf, poly, COFFEE_DEEP, 255, mask=head_mask)
         if rx > 7:
-            paint_over(
-                cheek_splat,
-                lambda d, sx=sx, sy=sy, rx=rx, ry=ry: d.ellipse(
-                    (S(sx - rx * 0.44), S(sy - ry * 0.46), S(sx - rx * 0.14), S(sy - ry * 0.12)),
-                    fill=COFFEE_SPEC,
-                ),
-                alpha_scale=0.60,
-            )
-    draw_ribbon(cheek_splat, catmull_rom_open(sp([(518, 388), (514, 408), (512, 428)]), 8), S(7), S(5), COFFEE_DEEP, w_mid=S(4))
-    composite_masked(layer, cheek_splat, head_mask)
+            fill_ellipse(buf, sx - rx * 0.29, sy - ry * 0.29, rx * 0.15, ry * 0.17, COFFEE_SPEC, alpha=155, mask=head_mask)
+    draw_ribbon(buf, catmull_rom_open([(518, 388), (514, 408), (512, 428)], 6), 7, 5, COFFEE_DEEP, w_mid=4.0, mask=head_mask)
 
     # Tiny glossy coffee drop clinging onto the tip of the mug-side whisker!
-    w_drop = catmull_rom_closed(sp([(624, 394), (631, 404), (628, 414), (622, 417), (617, 413), (618, 402)]), 8)
-    paint_over(layer, lambda d: d.polygon(w_drop, fill=COFFEE_DEEP))
-    paint_over(layer, lambda d: d.ellipse((S(620), S(406), S(624), S(410)), fill=COFFEE_SPEC), alpha_scale=0.82)
+    w_drop = catmull_rom_closed([(624, 394), (631, 404), (628, 414), (622, 417), (617, 413), (618, 402)], 6)
+    fill_poly(buf, w_drop, COFFEE_DEEP, 255)
+    fill_ellipse(buf, 622, 408, 2.0, 2.0, COFFEE_SPEC, alpha=210)
 
 
-def draw_steam_wisps(layer: Image.Image) -> None:
-    """Delicate curling warm steam rising from the fresh mug & spill against the teal wall."""
-    wisps = [
-        ([(706, 514), (678, 444), (716, 368), (682, 294), (712, 224)], 22, 4, 26, 128),
-        ([(764, 480), (796, 406), (756, 326), (802, 248), (776, 182)], 18, 3, 22, 112),
-        ([(868, 628), (902, 548), (866, 472), (906, 398)], 15, 3, 18, 86),
-    ]
-    for pts, ws, we, wm, alpha in wisps:
-        curve = catmull_rom_open(sp(pts), 14)
-        draw_ribbon(layer, curve, S(ws), S(we), (246, 250, 244, alpha), w_mid=S(wm), blur=8.0)
+def draw_steam_wisps(buf: bytearray) -> None:
+    """Airy curling steam simulated with 6 soft concentric translucent ribbons (no blur!)."""
+    wisps = (
+        ([(706, 514), (678, 444), (716, 368), (682, 294), (712, 224)], 22, 4, 26, 78),
+        ([(764, 480), (796, 406), (756, 326), (802, 248), (776, 182)], 18, 3, 22, 68),
+        ([(854, 496), (886, 428), (850, 360), (884, 292)], 14, 3, 17, 46),
+    )
+    for pts, ws, we, wm, peak_a in wisps:
+        curve = catmull_rom_open(pts, 12)
+        for mult, a_frac in (
+            (2.25, 0.08),
+            (1.80, 0.13),
+            (1.42, 0.19),
+            (1.08, 0.25),
+            (0.76, 0.28),
+            (0.45, 0.26),
+        ):
+            draw_ribbon(
+                buf, curve, ws * mult, we * mult, (246, 250, 244),
+                alpha=int(peak_a * a_frac), w_mid=wm * mult, aa_rows=1,
+            )
 
 
-def apply_smooth_vignette(img: Image.Image) -> Image.Image:
-    """Silky true radial vignette rendered at 1/8 resolution for blazing speed."""
-    w, h = img.size
-    ds = 8
-    sw, sh = max(16, w // ds), max(16, h // ds)
-    mask = Image.new("L", (sw, sh), 255)
-    d = ImageDraw.Draw(mask)
-    cx, cy = sw * 0.5, sh * 0.48
-    steps = 16
-    for i in range(steps):
-        frac = 1.0 - (i / steps) * 0.52
-        rx = sw * 0.72 * frac
-        ry = sh * 0.72 * frac
-        val = int(255 * (1.0 - ((i + 1) / steps) ** 1.6))
-        d.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=val)
-    mask = mask.filter(ImageFilter.GaussianBlur(radius=(64 * SCALE) / ds))
-    mask = mask.resize((w, h), Image.Resampling.BILINEAR)
-    dark = Image.new("RGBA", (w, h), (6, 20, 26, 90))
-    dark.putalpha(ImageChops.multiply(dark.getchannel("A"), mask))
-    img.alpha_composite(dark)
-    return img
+def apply_radial_vignette(buf: bytearray) -> None:
+    """Smooth elliptical corner vignette focusing attention tightly on cat and mug."""
+    cx, cy = W * 0.5, H * 0.48
+    inv_rx2 = 1.0 / ((W * 0.72) ** 2)
+    inv_ry2 = 1.0 / ((H * 0.72) ** 2)
+    # Only process corners outside inner clear radius d2 > 0.34!
+    for y in range(H):
+        dy = y + 0.5 - cy
+        dy2 = dy * dy * inv_ry2
+        if dy2 >= 0.34:
+            # Whole row gets darkened smoothly
+            off = y * W3
+            for x in range(W):
+                dx = x + 0.5 - cx
+                d2 = dx * dx * inv_rx2 + dy2
+                t = (d2 - 0.34) / 0.90
+                if t > 1.0:
+                    t = 1.0
+                a = int(86 * t * t)
+                if a > 0:
+                    inv = 255 - a
+                    p = off + x * 3
+                    buf[p] = (6 * a + buf[p] * inv) >> 8
+                    buf[p + 1] = (20 * a + buf[p + 1] * inv) >> 8
+                    buf[p + 2] = (26 * a + buf[p + 2] * inv) >> 8
+        else:
+            # Skip bright center interval in C-speed math!
+            inner_x = math.sqrt((0.34 - dy2) / inv_rx2)
+            l_end = max(0, int(cx - inner_x))
+            r_start = min(W, int(cx + inner_x))
+            off = y * W3
+            for x in range(0, l_end):
+                dx = x + 0.5 - cx
+                d2 = dx * dx * inv_rx2 + dy2
+                t = (d2 - 0.34) / 0.90
+                if t > 1.0:
+                    t = 1.0
+                a = int(86 * t * t)
+                if a > 0:
+                    inv = 255 - a
+                    p = off + x * 3
+                    buf[p] = (6 * a + buf[p] * inv) >> 8
+                    buf[p + 1] = (20 * a + buf[p + 1] * inv) >> 8
+                    buf[p + 2] = (26 * a + buf[p + 2] * inv) >> 8
+            for x in range(r_start, W):
+                dx = x + 0.5 - cx
+                d2 = dx * dx * inv_rx2 + dy2
+                t = (d2 - 0.34) / 0.90
+                if t > 1.0:
+                    t = 1.0
+                a = int(86 * t * t)
+                if a > 0:
+                    inv = 255 - a
+                    p = off + x * 3
+                    buf[p] = (6 * a + buf[p] * inv) >> 8
+                    buf[p + 1] = (20 * a + buf[p + 1] * inv) >> 8
+                    buf[p + 2] = (26 * a + buf[p + 2] * inv) >> 8
 
 
-def render_scene() -> Image.Image:
-    rng = random.Random(SEED)
+# ---------------------------------------------------------------------------
+# Pure stdlib PNG encoder (IHDR / IDAT / IEND with CRC32)
+# ---------------------------------------------------------------------------
 
-    # 1. Deep teal wall & pale warm cream tabletop
-    canvas = build_background(rng)
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type)
+    crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
 
-    # 2. Grounded contact shadow beneath the primly sitting cat
-    paint_over(
-        canvas,
-        lambda d: (
-            d.ellipse((S(58), S(780), S(548), S(880)), fill=(122, 90, 58, 255)),
-            d.ellipse((S(136), S(798), S(514), S(860)), fill=(96, 66, 40, 255)),
-        ),
-        alpha_scale=0.42,
-        blur=14,
+
+def encode_png_rgb(buf: bytearray, width: int, height: int) -> bytes:
+    stride = width * 3
+    # Filter type 0 (None) — blazing fast & compact for clean vector-shaded art
+    raw = bytearray((stride + 1) * height)
+    dst = 0
+    src = 0
+    for _ in range(height):
+        raw[dst] = 0
+        raw[dst + 1 : dst + 1 + stride] = buf[src : src + stride]
+        dst += 1 + stride
+        src += stride
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(raw, level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
     )
 
+
+def render_scene() -> bytearray:
+    rng = random.Random(SEED)
+    buf = bytearray(W * H * 3)
+
+    # 1. Deep teal paneled wall & sunlit cream tabletop
+    draw_background(buf, rng)
+
+    # 2. Grounded contact shadow under sitting cat
+    fill_soft_ellipse(buf, 303, 830, 248, 52, (122, 90, 58), 110, power=1.7)
+    fill_soft_ellipse(buf, 325, 829, 192, 32, (96, 66, 40), 95, power=1.8)
+
     # 3. Prim curled tabby tail
-    draw_cat_tail(canvas)
+    draw_cat_tail(buf)
 
-    # 4. Plump sitting body + seamless front legs (paws neatly together!)
-    body_mask, right_paw_mask = draw_cat_body_and_legs(canvas)
+    # 4. Plump sitting body + tucked front legs
+    body_mask, right_paw_mask = draw_cat_body_and_legs(buf)
 
-    # 5. Giant innocent orange tabby head + hard upper-left side-eye!
-    head_mask = draw_cat_head(canvas)
+    # 5. Giant innocent orange tabby head + hard upper-left side-eye
+    head_mask = draw_cat_head(buf)
 
     # 6. Toppled cherry-red ceramic mug & silky coffee spill puddle
-    draw_coffee_spill_and_mug(canvas)
+    draw_coffee_spill_and_mug(buf)
 
-    # 7. Unmistakable evidence: paw-print trail, drenched dripping paw, organic splashes
-    draw_evidence(canvas, head_mask, body_mask, right_paw_mask, rng)
+    # 7. Smoking-gun coffee evidence: paw-print trail, drenched dripping paw, splashes
+    draw_evidence(buf, head_mask, body_mask, right_paw_mask, rng)
 
     # 8. Piping-hot curling steam wisps against deep teal wall
-    draw_steam_wisps(canvas)
+    draw_steam_wisps(buf)
 
-    # 9. Gentle true-radial vignette
-    canvas = apply_smooth_vignette(canvas)
+    # 9. Smooth radial vignette
+    apply_radial_vignette(buf)
 
-    return canvas.convert("RGB").resize((OUTPUT_SIZE, OUTPUT_SIZE), Image.Resampling.LANCZOS)
+    return buf
 
 
 def main() -> None:
@@ -1464,8 +1502,9 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "entry.png"
 
-    img = render_scene()
-    img.save(out_path, format="PNG", compress_level=6)
+    buf = render_scene()
+    png_bytes = encode_png_rgb(buf, W, H)
+    out_path.write_bytes(png_bytes)
 
 
 if __name__ == "__main__":
